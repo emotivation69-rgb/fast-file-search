@@ -87,3 +87,4 @@ code { font-family: Consolas, monospace; }
 .pv-line .ln { display: inline-block; min-width: 4.5em; color: var(--muted); text-align: right; margin-right: 10px; user-select: none; }
 .pv-more { color: var(--muted); padding: 4px 0; }
 mark { background: var(--mark); color: var(--mark-fg); border-radius: 2px; }
+.bk { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }

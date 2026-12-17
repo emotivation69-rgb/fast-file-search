@@ -7,6 +7,7 @@ pub mod content;
 pub mod engine;
 pub mod extract;
 pub mod fsys;
+pub mod legacy;
 pub mod persist;
 pub mod query;
 pub mod scan;

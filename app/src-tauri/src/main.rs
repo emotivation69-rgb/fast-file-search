@@ -176,6 +176,47 @@ fn start_drag(window: Window, app: State<App>, generation: u64, indices: Vec<usi
     window.run_on_main_thread(move || shell::drag_out(hwnd, &p)).map_err(|e| e.to_string())
 }
 
+/// Ask where to save, then write settings + indexes there. `None` = cancelled.
+#[tauri::command]
+async fn backup_settings(window: Window, app: State<'_, App>) -> Result<Option<String>, String> {
+    let Some(path) = pick_file(window, true).await else { return Ok(None) };
+    let engine = app.engine.clone();
+    let p = path.clone();
+    let n = tauri::async_runtime::spawn_blocking(move || engine.backup(&p)).await.map_err(|e| e.to_string())??;
+    Ok(Some(format!("{}（インデックス {n} 件を含む）", path.display())))
+}
+
+/// Ask for a backup file, then replace settings and indexes with it. `false` = cancelled.
+#[tauri::command]
+async fn restore_settings(window: Window, handle: AppHandle, app: State<'_, App>) -> Result<bool, String> {
+    let Some(path) = pick_file(window, false).await else { return Ok(false) };
+    let engine = app.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || engine.restore(&path)).await.map_err(|e| e.to_string())??;
+    let hotkey = app.engine.settings().hotkeys.new_window;
+    register_hotkey(&handle, &app, &hotkey)?;
+    Ok(true)
+}
+
+#[cfg(windows)]
+async fn pick_file(window: Window, save: bool) -> Option<std::path::PathBuf> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let d = rfd::FileDialog::new().add_filter("FastFileSearch バックアップ", &["ffsbak"]).set_parent(&window);
+        if save {
+            d.set_title("設定とインデックスのバックアップ").set_file_name("FastFileSearch.ffsbak").save_file()
+        } else {
+            d.set_title("バックアップから復元").pick_file()
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[cfg(not(windows))]
+async fn pick_file(_window: Window, _save: bool) -> Option<std::path::PathBuf> {
+    None
+}
+
 #[tauri::command]
 fn open_log(app: State<App>) {
     let p = app.engine.log_path().to_string_lossy().into_owned();
@@ -300,7 +341,9 @@ fn main() {
             new_window,
             content_search,
             content_cancel,
-            content_rows
+            content_rows,
+            backup_settings,
+            restore_settings
         ])
         .build(tauri::generate_context!())
         .expect("error while building FastFileSearch");

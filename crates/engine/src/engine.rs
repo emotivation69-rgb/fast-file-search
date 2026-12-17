@@ -655,6 +655,100 @@ impl Engine {
 
     /// Replace the settings, save them, drop indexes of removed or disabled
     /// targets and scan targets that have no index yet.
+    // ---------------------------------------------------------------- backup / restore
+
+    /// Write settings and every saved index to one file (a zip), so a whole
+    /// setup (e.g. another site's NAS folders) can be switched back in later.
+    /// Returns the number of indexes written.
+    pub fn backup(&self, dest: &Path) -> Result<usize, String> {
+        use zip::write::SimpleFileOptions;
+        let s = self.settings();
+        let tmp = dest.with_extension("ffsbak.tmp");
+        let file = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        let mut z = zip::ZipWriter::new(std::io::BufWriter::new(file));
+        let opt = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).compression_level(Some(1)).large_file(true);
+        let mut written = 0;
+        let res: Result<(), String> = (|| {
+            z.start_file("ffs-backup.json", opt).map_err(|e| e.to_string())?;
+            let manifest = serde_json::json!({ "format": 1, "created_ms": ft_to_ms(now_filetime()), "targets": s.targets.iter().map(|t| &t.path).collect::<Vec<_>>() });
+            z.write_all(manifest.to_string().as_bytes()).map_err(|e| e.to_string())?;
+            z.start_file("settings.json", opt).map_err(|e| e.to_string())?;
+            z.write_all(&serde_json::to_vec_pretty(&s).expect("serializable")).map_err(|e| e.to_string())?;
+            for t in &s.targets {
+                let name = persist::file_name_for(&t.path);
+                let Ok(mut f) = std::fs::File::open(self.index_dir().join(&name)) else { continue };
+                z.start_file(format!("index/{name}"), opt).map_err(|e| e.to_string())?;
+                std::io::copy(&mut f, &mut z).map_err(|e| e.to_string())?;
+                written += 1;
+            }
+            z.finish().map_err(|e| e.to_string())?.flush().map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        std::fs::rename(&tmp, dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+        self.log(&format!("backup written: {} ({written} indexes)", dest.display()));
+        Ok(written)
+    }
+
+    /// Replace settings and indexes with those of a backup file. Targets
+    /// without an index in the backup are scanned afterwards.
+    pub fn restore(&self, src: &Path) -> Result<(), String> {
+        let f = std::fs::File::open(src).map_err(|e| format!("{}: {e}", src.display()))?;
+        let mut z = zip::ZipArchive::new(std::io::BufReader::new(f)).map_err(|_| "バックアップファイルではありません".to_string())?;
+        let settings: Settings = {
+            let mut e = z.by_name("settings.json").map_err(|_| "バックアップファイルではありません（settings.json がない）".to_string())?;
+            let mut t = String::new();
+            std::io::Read::read_to_string(&mut e, &mut t).map_err(|e| e.to_string())?;
+            serde_json::from_str(&t).map_err(|e| format!("設定が読めません: {e}"))?
+        };
+        // Stop everything that could write an index while we swap them.
+        self.cancel_scan(None);
+        for _ in 0..100 {
+            if self.inner.running.lock().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let dir = self.index_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                if e.path().extension().is_some_and(|x| x == "ffi") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        for i in 0..z.len() {
+            let mut e = z.by_index(i).map_err(|e| e.to_string())?;
+            let Some(name) = e.name().ok().and_then(|n| n.strip_prefix("index/").map(str::to_string)) else { continue };
+            // Only plain index file names: nothing may land outside the index folder.
+            if !name.ends_with(".ffi") || name.contains(['/', '\\', ':']) || name.starts_with('.') {
+                continue;
+            }
+            let tmp = dir.join(format!("{name}.tmp"));
+            let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            std::io::copy(&mut e, &mut out).map_err(|e| e.to_string())?;
+            drop(out);
+            std::fs::rename(&tmp, dir.join(&name)).map_err(|e| e.to_string())?;
+        }
+        settings.save(&self.inner.data_dir.join("settings.json")).map_err(|e| e.to_string())?;
+        *self.inner.settings.write() = settings.clone();
+        self.inner.segments.lock().clear();
+        self.inner.info.lock().clear();
+        self.load_saved();
+        for t in settings.targets.iter().filter(|t| t.enabled) {
+            if !self.inner.segments.lock().contains_key(&key(&t.path)) {
+                self.start_scan(t.clone());
+            }
+        }
+        self.log(&format!("restored from {}", src.display()));
+        self.emit_status();
+        Ok(())
+    }
+
     pub fn set_settings(&self, s: Settings) -> std::io::Result<()> {
         s.save(&self.inner.data_dir.join("settings.json"))?;
         let old = std::mem::replace(&mut *self.inner.settings.write(), s.clone());
@@ -741,6 +835,36 @@ mod tests {
 
     fn ft_of(z: &jiff::Zoned) -> i64 {
         unix_to_filetime(z.timestamp().as_second(), 0)
+    }
+
+    #[test]
+    fn backup_and_restore() {
+        let data = tempfile::tempdir().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        std::fs::write(files.path().join("needle.txt"), "x").unwrap();
+        let root = files.path().to_string_lossy().to_string();
+        let e = Engine::start(data.path(), |_| {});
+        let mut s = e.settings();
+        s.targets = vec![Target { path: root.clone(), enabled: true, include_subfolders: true, schedule: Schedule::Never }];
+        e.set_settings(s).unwrap();
+        for _ in 0..200 {
+            if e.status().total == 1 && !e.status().scanning {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let bak = data.path().join("site-a.ffsbak");
+        assert_eq!(e.backup(&bak).unwrap(), 1);
+
+        // Switch to another setup, then restore the first one.
+        let mut other = e.settings();
+        other.targets.clear();
+        e.set_settings(other).unwrap();
+        assert_eq!(e.status().total, 0);
+        e.restore(&bak).unwrap();
+        assert_eq!(e.settings().targets[0].path, root);
+        assert_eq!(e.status().total, 1, "index restored without rescanning");
+        assert!(e.restore(&files.path().join("needle.txt")).is_err());
     }
 
     #[test]

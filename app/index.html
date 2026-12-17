@@ -117,6 +117,14 @@
           <label>共有あたり同時スレッド <input type="number" id="pf-share" min="1" max="32" /></label>
           <label>ネットワーク応答待ち上限（秒） <input type="number" id="pf-timeout" min="1" max="300" /></label>
         </div>
+        <h2>バックアップと復元</h2>
+        <p class="hint">検索対象・除外・中身検索フォルダ・キー割り当てなどの設定と、作成済みのインデックスを 1 つのファイル（.ffsbak）に保存します。拠点やネットワーク機器ごとにファイルを分けておけば、「復元」で丸ごと切り替えられます（インデックスも戻るので再スキャン不要）。</p>
+        <div class="bk">
+          <button type="button" id="btn-backup">バックアップ…</button>
+          <button type="button" id="btn-restore">復元…</button>
+          <span id="bk-msg" class="hint"></span>
+        </div>
+
         <div class="dlg-buttons">
           <button type="button" id="btn-log">スキャンログを開く</button>
           <span class="grow"></span>

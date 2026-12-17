@@ -589,6 +589,7 @@ async function openSettings(section?: string) {
   draft = await invoke<Settings>("get_settings");
   lastStatus = await invoke<Status>("status");
   $<HTMLTextAreaElement>("targets-add").value = "";
+  $("bk-msg").textContent = "";
   $<HTMLInputElement>("ex-hidden").checked = draft.exclusions.exclude_hidden;
   $<HTMLInputElement>("ex-system").checked = draft.exclusions.exclude_system;
   $<HTMLTextAreaElement>("ex-folders").value = draft.exclusions.folders.join("\n");
@@ -650,6 +651,35 @@ $("btn-save").addEventListener("click", async () => {
   }
 });
 $("btn-log").addEventListener("click", () => invoke("open_log"));
+
+$("btn-backup").addEventListener("click", async () => {
+  const msg = $("bk-msg");
+  msg.textContent = "保存しています…";
+  try {
+    const where = await invoke<string | null>("backup_settings");
+    msg.textContent = where ? `保存しました: ${where}` : "";
+  } catch (e) {
+    msg.textContent = `保存できませんでした: ${e}`;
+  }
+});
+
+$("btn-restore").addEventListener("click", async () => {
+  const msg = $("bk-msg");
+  if (!confirm("いまの設定とインデックスは、選んだバックアップの内容に置き換わります。\n必要なら先に「バックアップ…」で保存してください。\n\n続けますか？")) return;
+  try {
+    const done = await invoke<boolean>("restore_settings");
+    if (!done) return;
+    const s = await invoke<Settings>("get_settings");
+    fillFilters(s.filters);
+    setContentFolders(s.content.folders);
+    applyTheme(s.appearance.theme, true);
+    dlg.close();
+    await openSettings();
+    $("bk-msg").textContent = "復元しました。インデックスのない対象は今から更新します。";
+  } catch (e) {
+    msg.textContent = `復元できませんでした: ${e}`;
+  }
+});
 
 // Hotkey capture: press the combination while the field has focus.
 const hk = $<HTMLInputElement>("hk-new");

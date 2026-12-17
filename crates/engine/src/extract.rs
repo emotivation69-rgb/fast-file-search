@@ -10,6 +10,12 @@ pub enum Kind {
     Excel,
     PowerPoint,
     Pdf,
+    /// Word 97-2003 (.doc).
+    Doc,
+    /// Excel 97-2003 (.xls) and binary workbooks (.xlsb).
+    Xls,
+    /// PowerPoint 97-2003 (.ppt).
+    Ppt,
     /// Not searchable (images, archives, executables...).
     Skip,
 }
@@ -22,9 +28,12 @@ pub fn kind_of(ext: &str) -> Kind {
         "xlsx" | "xlsm" | "xltx" | "xltm" => Kind::Excel,
         "pptx" | "pptm" | "ppsx" | "potx" => Kind::PowerPoint,
         "pdf" => Kind::Pdf,
+        "doc" | "dot" => Kind::Doc,
+        "xls" | "xlt" | "xlsb" => Kind::Xls,
+        "ppt" | "pps" | "pot" => Kind::Ppt,
         "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "ico" | "tif" | "tiff" | "heic" | "psd" | "mp3" | "mp4" | "m4a" | "wav"
         | "flac" | "avi" | "mkv" | "mov" | "wmv" | "zip" | "7z" | "rar" | "lzh" | "gz" | "cab" | "iso" | "exe" | "dll" | "msi"
-        | "sys" | "bin" | "dat" | "db" | "sqlite" | "doc" | "xls" | "ppt" | "pst" | "ost" | "lnk" => Kind::Skip,
+        | "sys" | "bin" | "dat" | "db" | "sqlite" | "pst" | "ost" | "lnk" => Kind::Skip,
         _ => Kind::Text,
     }
 }
@@ -182,6 +191,10 @@ pub fn extract(kind: Kind, bytes: &[u8]) -> Result<Option<String>, String> {
             &["a:p"],
         )
         .map(Some),
+        // The binary parsers may panic on damaged files too: contained by the caller.
+        Kind::Doc => crate::legacy::doc(bytes).map(Some),
+        Kind::Xls => crate::legacy::spreadsheet(bytes).map(Some),
+        Kind::Ppt => crate::legacy::ppt(bytes).map(Some),
         Kind::Pdf => {
             // The PDF parser may panic on damaged files: contain it.
             let b = bytes.to_vec();
