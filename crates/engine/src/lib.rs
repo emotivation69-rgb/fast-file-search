@@ -13,6 +13,7 @@ pub mod query;
 pub mod scan;
 pub mod search;
 pub mod segment;
+pub mod watch;
 pub mod wildcard;
 
 pub use content::ContentHit;

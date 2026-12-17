@@ -23,6 +23,10 @@ pub struct Target {
     #[serde(default = "yes")]
     pub include_subfolders: bool,
     pub schedule: Schedule,
+    /// Follow changes as they happen (the OS reports changed folders); the
+    /// schedule then only acts as a safety net.
+    #[serde(default = "yes")]
+    pub watch: bool,
 }
 
 impl Target {
@@ -201,6 +205,7 @@ impl Default for Settings {
                 enabled: true,
                 include_subfolders: true,
                 schedule: Schedule::Interval { hours: 1 },
+                watch: true,
             }],
             exclusions: Exclusions::default(),
             performance: Performance::default(),

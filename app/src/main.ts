@@ -28,6 +28,7 @@ type TargetStatus = TargetState & {
   entries: number;
   last_scan_ms: number;
   skipped_last_scan: number;
+  watching: boolean;
 };
 
 interface Status {
@@ -48,7 +49,7 @@ interface TypeFilter {
 interface Settings {
   filters: TypeFilter[];
   hotkeys: { new_window: string };
-  targets: { path: string; enabled: boolean; include_subfolders: boolean; schedule: Schedule }[];
+  targets: { path: string; enabled: boolean; include_subfolders: boolean; schedule: Schedule; watch: boolean }[];
   exclusions: { exclude_hidden: boolean; exclude_system: boolean; folders: string[]; patterns: string[] };
   performance: {
     local_threads: number;
@@ -485,7 +486,7 @@ q.addEventListener("keydown", (ev) => {
 function stateText(t: TargetStatus): string {
   switch (t.state) {
     case "idle":
-      return t.skipped_last_scan ? `完了（スキップ ${t.skipped_last_scan} 件）` : "完了";
+      return (t.skipped_last_scan ? `完了（スキップ ${t.skipped_last_scan} 件）` : "完了") + (t.watching ? "・リアルタイム" : "");
     case "queued":
       return "待機中";
     case "scanning":
@@ -551,6 +552,7 @@ function renderTargets() {
       return `<tr>
         <td><input type="checkbox" data-en="${i}" ${t.enabled ? "checked" : ""}></td>
         <td class="path">${esc(t.path)}</td>
+        <td><input type="checkbox" data-watch="${i}" ${t.watch ? "checked" : ""} title="変更をすぐ反映する"></td>
         <td><select data-sch="${i}">${opts}${custom}</select></td>
         <td>${st ? st.entries.toLocaleString("ja-JP") : ""}</td>
         <td>${st ? esc(stateText(st)) : "未保存"}</td>
@@ -565,6 +567,7 @@ $("targets-body").addEventListener("change", (ev) => {
   if (!draft) return;
   if (t.dataset.en) draft.targets[+t.dataset.en].enabled = t.checked;
   if (t.dataset.sch) draft.targets[+t.dataset.sch].schedule = JSON.parse(t.value);
+  if (t.dataset.watch) draft.targets[+t.dataset.watch].watch = t.checked;
 });
 $("targets-body").addEventListener("click", (ev) => {
   const t = ev.target as HTMLElement;
@@ -620,6 +623,7 @@ $("btn-save").addEventListener("click", async () => {
       path,
       enabled: true,
       include_subfolders: true,
+      watch: true,
       schedule: unc ? { kind: "daily", hour: 3, minute: 0 } : { kind: "interval", hours: 1 },
     });
   }

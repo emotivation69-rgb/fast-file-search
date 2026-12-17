@@ -88,6 +88,40 @@ impl Segment {
         id
     }
 
+    /// Copy entry `i` of `src` under `parent`, keeping its names (no re-folding).
+    /// `meta` replaces size, times and attributes when given.
+    pub fn push_from(&mut self, src: &Segment, i: usize, parent: u32, meta: Option<&RawEntry>) -> u32 {
+        let id = self.parent.len() as u32;
+        let name = src.name(i);
+        self.name_off.push(self.names.len() as u32);
+        self.name_len.push(name.len() as u16);
+        self.names.push_str(name);
+        let folded = src.folded_name(i);
+        self.folded_off.push(self.folded.len() as u32);
+        self.folded_len.push(folded.len() as u16);
+        self.folded.push_str(folded);
+        self.parent.push(parent);
+        match meta {
+            Some(e) => {
+                self.size.push(e.size);
+                self.modified.push(e.modified);
+                self.created.push(e.created);
+                self.attrs.push(e.attrs);
+            }
+            None => {
+                self.size.push(src.size[i]);
+                self.modified.push(src.modified[i]);
+                self.created.push(src.created[i]);
+                self.attrs.push(src.attrs[i]);
+            }
+        }
+        self.child_count.push(0);
+        if parent != NO_PARENT {
+            self.child_count[parent as usize] += 1;
+        }
+        id
+    }
+
     #[inline]
     pub fn name(&self, i: usize) -> &str {
         let o = self.name_off[i] as usize;

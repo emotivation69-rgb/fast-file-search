@@ -78,7 +78,7 @@ impl CompiledExclusions {
     }
 
     /// Whether `entry`, whose full path is `full`, is left out of the index.
-    fn excluded(&self, entry: &RawEntry, full: &str) -> bool {
+    pub fn excluded(&self, entry: &RawEntry, full: &str) -> bool {
         if self.hidden && entry.attrs & ATTR_HIDDEN != 0 {
             return true;
         }
@@ -108,12 +108,12 @@ impl CompiledExclusions {
 }
 
 /// Folded path with one separator style and no trailing separator.
-fn norm(p: &str) -> String {
+pub fn norm(p: &str) -> String {
     let s: String = p.chars().map(|c| if c == '/' || c == '\\' { SEP } else { c }).collect();
     fold(s.trim_end_matches(SEP))
 }
 
-fn join(dir: &str, name: &str) -> String {
+pub fn join(dir: &str, name: &str) -> String {
     let mut s = String::with_capacity(dir.len() + name.len() + 1);
     s.push_str(dir.trim_end_matches(['\\', '/']));
     s.push(SEP);

@@ -5,6 +5,8 @@
 use crate::cancel::CancelToken;
 use crate::config::{expand_env, Schedule, Settings, Target};
 use crate::content::{self, ContentHit, ContentJob, ContentProgress};
+use crate::fsys;
+use crate::watch::{self, WatchEvent};
 use crate::fsys::{now_filetime, FILETIME_UNIX_EPOCH};
 use crate::persist;
 use crate::scan::{self, CompiledExclusions, ScanOptions, ScanOutcome, ScanProgress, SkipReason};
@@ -15,7 +17,7 @@ use arc_swap::ArcSwap;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,6 +71,8 @@ pub struct TargetStatus {
     /// Unix milliseconds, 0 = never.
     pub last_scan_ms: i64,
     pub skipped_last_scan: u64,
+    /// Changes are being followed in real time.
+    pub watching: bool,
     #[serde(flatten)]
     pub state: TargetState,
 }
@@ -144,6 +148,12 @@ struct Inner {
     log: Mutex<Option<std::fs::File>>,
     on_event: Callback,
     content: Mutex<HashMap<u32, ContentRun>>,
+    /// Real-time watchers by target key.
+    watchers: Mutex<HashMap<String, CancelToken>>,
+    /// When a target's watcher last failed (retried after a minute).
+    watch_failed: Mutex<HashMap<String, Instant>>,
+    /// Segments patched in memory but not yet saved.
+    dirty: Mutex<HashSet<String>>,
 }
 
 #[derive(Clone)]
@@ -187,6 +197,9 @@ impl Engine {
             log: Mutex::new(log),
             on_event: Arc::new(on_event),
             content: Mutex::new(HashMap::new()),
+            watchers: Mutex::new(HashMap::new()),
+            watch_failed: Mutex::new(HashMap::new()),
+            dirty: Mutex::new(HashSet::new()),
         });
         let engine = Engine { inner };
         engine.load_saved();
@@ -568,6 +581,7 @@ impl Engine {
                         self.rebuild_snapshot();
                     }
                     self.log(&format!("scan done {root}: {} entries, {skipped} skipped", n - 1));
+                    self.inner.dirty.lock().remove(&k);
                     if degraded { Some(TargetState::Degraded) } else { None }
                 }
             }
@@ -591,7 +605,162 @@ impl Engine {
             i.state = state;
             i.skipped = skipped;
         }
+        self.ensure_watchers();
         self.emit_status();
+    }
+
+    // ---------------------------------------------------------------- real-time updates
+
+    /// Start watchers for targets that want one and have an index; stop the rest.
+    fn ensure_watchers(&self) {
+        let wanted: Vec<Target> = self.inner.settings.read().targets.iter().filter(|t| t.enabled && t.watch).cloned().collect();
+        let mut w = self.inner.watchers.lock();
+        w.retain(|k, c| {
+            let keep = wanted.iter().any(|t| key(&t.path) == *k) && !c.is_cancelled();
+            if !keep {
+                c.cancel();
+            }
+            keep
+        });
+        for t in wanted {
+            let k = key(&t.path);
+            if w.contains_key(&k) || !self.inner.segments.lock().contains_key(&k) {
+                continue;
+            }
+            if self.inner.watch_failed.lock().get(&k).is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+                continue;
+            }
+            let cancel = CancelToken::new();
+            w.insert(k, cancel.clone());
+            let e = self.clone();
+            let _ = std::thread::Builder::new().name("ffs-watch".into()).spawn(move || e.watch_target(t, cancel));
+        }
+    }
+
+    fn watch_target(&self, t: Target, cancel: CancelToken) {
+        let k = key(&t.path);
+        let (tx, rx) = unbounded::<WatchEvent>();
+        let applier = {
+            let e = self.clone();
+            let (t, cancel) = (t.clone(), cancel.clone());
+            std::thread::Builder::new().name("ffs-watch-apply".into()).spawn(move || e.apply_loop(t, rx, cancel)).ok()
+        };
+        self.log(&format!("watch start {}", t.path));
+        self.emit_status();
+        let r = watch::watch(&t.path, &cancel, &mut |ev| {
+            let _ = tx.send(ev);
+        });
+        drop(tx);
+        if let Err(err) = r {
+            self.log(&format!("watch stopped {}: {err}", t.path));
+            self.inner.watch_failed.lock().insert(k.clone(), Instant::now());
+            cancel.cancel();
+        }
+        if let Some(a) = applier {
+            let _ = a.join();
+        }
+        let mut w = self.inner.watchers.lock();
+        if w.get(&k).is_some_and(|c| c.is_cancelled()) {
+            w.remove(&k);
+        }
+        drop(w);
+        self.emit_status();
+    }
+
+    /// Collect change batches (a short quiet period, at most two seconds),
+    /// then patch the target's segment with them.
+    fn apply_loop(&self, t: Target, rx: Receiver<WatchEvent>, cancel: CancelToken) {
+        let k = key(&t.path);
+        let mut dirs: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut overflow = false;
+        fn take(ev: WatchEvent, dirs: &mut Vec<String>, seen: &mut HashSet<String>, overflow: &mut bool) {
+            match ev {
+            WatchEvent::Changed(d) => {
+                for x in d {
+                    if seen.insert(watch::dir_key(&x)) {
+                        dirs.push(x);
+                    }
+                }
+            }
+            WatchEvent::Overflow => *overflow = true,
+            }
+        }
+        while let Ok(first) = rx.recv() {
+            take(first, &mut dirs, &mut seen, &mut overflow);
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(2) {
+                match rx.recv_timeout(Duration::from_millis(400)) {
+                    Ok(ev) => take(ev, &mut dirs, &mut seen, &mut overflow),
+                    Err(_) => break,
+                }
+            }
+            // A full scan is running: wait for it, then apply what changed meanwhile.
+            while self.inner.running.lock().contains_key(&k) && !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(500));
+                while let Ok(ev) = rx.try_recv() {
+                    take(ev, &mut dirs, &mut seen, &mut overflow);
+                }
+            }
+            if cancel.is_cancelled() {
+                return;
+            }
+            if overflow {
+                self.log(&format!("watch overflow {}: full rescan", t.path));
+                self.start_scan(t.clone());
+            } else if !dirs.is_empty() {
+                self.apply_changes(&t, &dirs, &cancel);
+            }
+            dirs.clear();
+            seen.clear();
+            overflow = false;
+        }
+    }
+
+    fn apply_changes(&self, t: &Target, dirs: &[String], cancel: &CancelToken) {
+        let k = key(&t.path);
+        let Some(old) = self.inner.segments.lock().get(&k).cloned() else { return };
+        let (excl, timeout) = {
+            let s = self.inner.settings.read();
+            (CompiledExclusions::new(&s.exclusions), t.is_network().then(|| Duration::from_secs(s.performance.network_timeout_secs.max(1))))
+        };
+        let scan_dir = |p: &str| {
+            let opts = ScanOptions { root: p.to_string(), include_subfolders: t.include_subfolders, threads: 4, timeout, probe_timeout: None, exclusions: excl.clone() };
+            match scan::scan(&opts, cancel, Arc::new(ScanProgress::default()), &|_| {}) {
+                ScanOutcome::Complete { segment, .. } => Some(segment),
+                _ => None,
+            }
+        };
+        let started = Instant::now();
+        let Some(new) = watch::patch(&old, dirs, &excl, &|d| fsys::list_dir(d), &scan_dir) else { return };
+        let delta = new.len() as i64 - old.len() as i64;
+        {
+            let mut segs = self.inner.segments.lock();
+            // A full scan may have replaced the segment meanwhile; its result wins.
+            if !segs.get(&k).is_some_and(|cur| Arc::ptr_eq(cur, &old)) {
+                return;
+            }
+            segs.insert(k.clone(), Arc::new(new));
+        }
+        self.inner.dirty.lock().insert(k);
+        self.rebuild_snapshot();
+        tracing::debug!("patched {} ({} folders, {delta:+} entries) in {:?}", t.path, dirs.len(), started.elapsed());
+    }
+
+    /// Save segments that were patched in memory.
+    fn save_dirty(&self) {
+        let keys: Vec<String> = self.inner.dirty.lock().drain().collect();
+        for k in keys {
+            let Some(seg) = self.inner.segments.lock().get(&k).cloned() else { continue };
+            if let Err(e) = persist::save(&self.index_dir(), &seg) {
+                self.log(&format!("save failed {}: {e}", seg.root));
+            }
+        }
+    }
+
+    /// Save pending real-time changes now (call before the app exits).
+    pub fn flush(&self) {
+        self.save_dirty();
     }
 
     fn set_state(&self, k: &str, s: Option<TargetState>) {
@@ -616,6 +785,7 @@ impl Engine {
     pub fn status(&self) -> Status {
         let settings = self.inner.settings.read().clone();
         let segs = self.inner.segments.lock().clone();
+        let watching: HashSet<String> = self.inner.watchers.lock().keys().cloned().collect();
         let info = self.inner.info.lock();
         let targets: Vec<TargetStatus> = settings
             .targets
@@ -630,6 +800,7 @@ impl Engine {
                     entries: seg.map(|s| s.len().saturating_sub(1)).unwrap_or(0),
                     last_scan_ms: seg.map(|s| ft_to_ms(s.scanned_at)).unwrap_or(0),
                     skipped_last_scan: i.map(|i| i.skipped).unwrap_or(0),
+                    watching: watching.contains(&k),
                     state: if !t.enabled { TargetState::Disabled } else { i.and_then(|i| i.state.clone()).unwrap_or(TargetState::Idle) },
                 }
             })
@@ -744,6 +915,8 @@ impl Engine {
                 self.start_scan(t.clone());
             }
         }
+        self.inner.dirty.lock().clear();
+        self.ensure_watchers();
         self.log(&format!("restored from {}", src.display()));
         self.emit_status();
         Ok(())
@@ -777,6 +950,7 @@ impl Engine {
                 self.start_scan(t.clone());
             }
         }
+        self.ensure_watchers();
         self.emit_status();
         Ok(())
     }
@@ -801,6 +975,8 @@ impl Engine {
                     self.start_scan(t);
                 }
             }
+            self.ensure_watchers();
+            self.save_dirty();
             std::thread::sleep(Duration::from_secs(30));
         }
     }
@@ -845,7 +1021,7 @@ mod tests {
         let root = files.path().to_string_lossy().to_string();
         let e = Engine::start(data.path(), |_| {});
         let mut s = e.settings();
-        s.targets = vec![Target { path: root.clone(), enabled: true, include_subfolders: true, schedule: Schedule::Never }];
+        s.targets = vec![Target { path: root.clone(), enabled: true, include_subfolders: true, schedule: Schedule::Never, watch: false }];
         e.set_settings(s).unwrap();
         for _ in 0..200 {
             if e.status().total == 1 && !e.status().scanning {
@@ -887,7 +1063,7 @@ mod tests {
         std::fs::write(tree.path().join("sub/見積書.xlsx"), b"abc").unwrap();
         std::fs::write(tree.path().join("readme.txt"), b"a").unwrap();
         let s = Settings {
-            targets: vec![Target { path: tree.path().to_string_lossy().into(), enabled: true, include_subfolders: true, schedule: Schedule::Never }],
+            targets: vec![Target { path: tree.path().to_string_lossy().into(), enabled: true, include_subfolders: true, schedule: Schedule::Never, watch: false }],
             exclusions: Exclusions { exclude_hidden: false, exclude_system: false, folders: vec![], patterns: vec![] },
             ..Settings::default()
         };

@@ -303,7 +303,11 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, ev| match ev.id().as_ref() {
                     "new" => open_search_window(app),
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        // Keep real-time changes made since the last periodic save.
+                        app.state::<App>().engine.flush();
+                        app.exit(0)
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, ev| {
