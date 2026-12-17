@@ -193,12 +193,15 @@ mod imp {
 
 #[cfg(windows)]
 mod drag {
+    use std::sync::Once;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Com::{CoTaskMemFree, IDataObject};
-    use windows::Win32::System::Ole::{IDropSource, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+    use windows::Win32::System::Ole::{IDropSource, OleInitialize, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-    use windows::Win32::UI::Shell::{SHCreateDataObject, SHDoDragDrop, SHParseDisplayName};
+    use windows::Win32::UI::Shell::{SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHParseDisplayName, BHID_DataObject};
+
+    static OLE: Once = Once::new();
 
     /// Drag files out to Explorer, the desktop or another app, exactly like
     /// dragging from Explorer: same volume moves, other volume copies, Shift and
@@ -206,6 +209,10 @@ mod drag {
     pub fn drag_out(hwnd_raw: isize, paths: &[String]) {
         let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
         unsafe {
+            // Drag and drop needs OLE (not just COM) on this thread.
+            OLE.call_once(|| {
+                let _ = OleInitialize(None);
+            });
             let mut pidls: Vec<*mut ITEMIDLIST> = Vec::new();
             for p in paths {
                 let w: Vec<u16> = p.encode_utf16().chain(Some(0)).collect();
@@ -215,10 +222,14 @@ mod drag {
                 }
             }
             if !pidls.is_empty() {
+                // A shell item array takes absolute IDs, so items may come from
+                // different folders (like Explorer's own search results).
                 let items: Vec<*const ITEMIDLIST> = pidls.iter().map(|&p| p as *const ITEMIDLIST).collect();
-                if let Ok(data) = SHCreateDataObject::<_, IDataObject>(None, Some(&items), None::<&IDataObject>) {
-                    // The shell supplies the drag image and the default drop source.
-                    let _ = SHDoDragDrop(Some(hwnd), &data, None::<&IDropSource>, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+                if let Ok(arr) = SHCreateShellItemArrayFromIDLists(&items) {
+                    if let Ok(data) = arr.BindToHandler::<_, IDataObject>(None::<&windows::Win32::System::Com::IBindCtx>, &BHID_DataObject) {
+                        // The shell supplies the drag image and the default drop source.
+                        let _ = SHDoDragDrop(Some(hwnd), &data, None::<&IDropSource>, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+                    }
                 }
             }
             for p in pidls {
