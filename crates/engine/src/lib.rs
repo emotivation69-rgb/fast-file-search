@@ -1,0 +1,15 @@
+//! Search engine for fast-file-search. Knows nothing about the UI: the app
+//! talks to it through [`Engine`] and receives [`Event`]s.
+
+pub mod cancel;
+pub mod config;
+pub mod engine;
+pub mod fsys;
+pub mod persist;
+pub mod scan;
+pub mod search;
+pub mod segment;
+pub mod wildcard;
+
+pub use engine::{Engine, Event, Row, Status, TargetState, TargetStatus};
+pub use search::SortKey;

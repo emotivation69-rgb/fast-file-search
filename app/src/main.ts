@@ -1,0 +1,535 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+
+// ------------------------------------------------------------------ types
+
+type SortKey = "name" | "path" | "size" | "modified" | "created" | "ext";
+
+interface Row {
+  name: string;
+  folder: string;
+  size: number;
+  is_dir: boolean;
+  modified_ms: number;
+  created_ms: number;
+  ext: string;
+}
+
+type TargetState =
+  | { state: "idle" | "queued" | "degraded" | "disabled" }
+  | { state: "scanning"; dirs: number; entries: number; skipped: number; current: string }
+  | { state: "offline" | "failed"; message: string };
+
+type TargetStatus = TargetState & {
+  path: string;
+  network: boolean;
+  entries: number;
+  last_scan_ms: number;
+  skipped_last_scan: number;
+};
+
+interface Status {
+  total: number;
+  memory_bytes: number;
+  scanning: boolean;
+  targets: TargetStatus[];
+}
+
+type Schedule = { kind: "daily"; hour: number; minute: number } | { kind: "interval"; hours: number } | { kind: "never" };
+
+interface Settings {
+  targets: { path: string; enabled: boolean; include_subfolders: boolean; schedule: Schedule }[];
+  exclusions: { exclude_hidden: boolean; exclude_system: boolean; folders: string[]; patterns: string[] };
+  performance: {
+    local_threads: number;
+    network_threads: number;
+    per_share_threads: number;
+    network_timeout_secs: number;
+    probe_timeout_ms: number;
+  };
+}
+
+type EngineEvent =
+  | { type: "search_done"; generation: number; count: number; total: number; elapsed_ms: number }
+  | { type: "index_changed"; total: number }
+  | ({ type: "status" } & Status);
+
+// ------------------------------------------------------------------ columns
+
+interface Column {
+  key: SortKey;
+  title: string;
+  width: number;
+  num?: boolean;
+  render: (r: Row) => string;
+}
+
+const fmtDate = (ms: number) => {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+const fmtKB = (b: number) => `${Math.ceil(b / 1024).toLocaleString("ja-JP")} KB`;
+const fmtBytes = (b: number) => {
+  const u = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  let v = b;
+  while (v >= 1024 && i < u.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${i === 0 ? v : v.toFixed(1)} ${u[i]}`;
+};
+const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
+
+const savedWidths: Record<string, number> = JSON.parse(localStorage.getItem("colWidths") || "{}");
+const columns: Column[] = [
+  { key: "name", title: "名前", width: 320, render: (r) => `<span class="ico">${r.is_dir ? "📁" : "📄"}</span>${esc(r.name)}` },
+  { key: "path", title: "フォルダ", width: 420, render: (r) => esc(r.folder) },
+  { key: "size", title: "サイズ", width: 100, num: true, render: (r) => (r.is_dir ? "" : fmtKB(r.size)) },
+  { key: "modified", title: "更新日時", width: 130, render: (r) => fmtDate(r.modified_ms) },
+  { key: "created", title: "作成日時", width: 130, render: (r) => fmtDate(r.created_ms) },
+  { key: "ext", title: "拡張子", width: 70, render: (r) => esc(r.ext) },
+];
+for (const c of columns) if (savedWidths[c.key]) c.width = savedWidths[c.key];
+
+// ------------------------------------------------------------------ state
+
+const ROW_H = 24;
+const MAX_PX = 8_000_000; // browsers cap element height; scale beyond this
+
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const q = $<HTMLInputElement>("q");
+const head = $("head");
+const viewport = $("viewport");
+const spacer = $("spacer");
+const rowsEl = $("rows");
+
+let sort: SortKey = (localStorage.getItem("sort") as SortKey) || "name";
+let desc = localStorage.getItem("desc") === "1";
+let wantedGen = 0; // newest search we asked for
+let gen = 0; // search whose results are shown
+let count = 0;
+let keepScroll = false;
+const cache = new Map<number, Row>();
+const sel = new Set<number>();
+let anchor = -1;
+let cursor = -1;
+
+// ------------------------------------------------------------------ search
+
+async function runSearch(keep = false) {
+  keepScroll = keep;
+  localStorage.setItem("sort", sort);
+  localStorage.setItem("desc", desc ? "1" : "0");
+  wantedGen = await invoke<number>("search", { text: q.value, sort, descending: desc });
+}
+
+function onSearchDone(e: { generation: number; count: number; total: number; elapsed_ms: number }) {
+  if (e.generation < wantedGen) return; // an older search; a newer one is on its way
+  gen = e.generation;
+  count = e.count;
+  cache.clear();
+  sel.clear();
+  anchor = cursor = -1;
+  if (!keepScroll) viewport.scrollTop = 0;
+  $("st-hits").textContent = `${count.toLocaleString("ja-JP")} 件ヒット`;
+  $("st-total").textContent = `インデックス ${e.total.toLocaleString("ja-JP")} 件`;
+  $("st-time").textContent = `${e.elapsed_ms} ms`;
+  $("st-sel").textContent = "";
+  layout();
+}
+
+// ------------------------------------------------------------------ virtual list
+
+function scale() {
+  return Math.min(count * ROW_H, MAX_PX);
+}
+
+/** Index of the first row to show for the current scroll position. */
+function firstRow(): number {
+  const vh = viewport.clientHeight;
+  const visible = Math.ceil(vh / ROW_H);
+  if (count * ROW_H <= MAX_PX) return Math.floor(viewport.scrollTop / ROW_H);
+  const maxScroll = Math.max(1, MAX_PX - vh);
+  return Math.round((viewport.scrollTop / maxScroll) * Math.max(0, count - visible));
+}
+
+function layout() {
+  spacer.style.height = `${scale()}px`;
+  render();
+}
+
+let fetching = false;
+let refetch = false;
+
+async function ensureRows(start: number, n: number) {
+  let missing = -1;
+  for (let i = start; i < Math.min(count, start + n); i++) {
+    if (!cache.has(i)) {
+      missing = i;
+      break;
+    }
+  }
+  if (missing < 0) return;
+  if (fetching) {
+    refetch = true;
+    return;
+  }
+  fetching = true;
+  const g = gen;
+  const from = Math.max(0, start - 50);
+  const got = await invoke<Row[] | null>("rows", { generation: g, start: from, count: n + 100 });
+  fetching = false;
+  if (got && g === gen) {
+    if (cache.size > 20000) cache.clear();
+    got.forEach((r, k) => cache.set(from + k, r));
+    render();
+  }
+  if (refetch) {
+    refetch = false;
+    render();
+  }
+}
+
+function render() {
+  const vh = viewport.clientHeight;
+  const n = Math.ceil(vh / ROW_H) + 1;
+  const first = firstRow();
+  const offset = count * ROW_H <= MAX_PX ? viewport.scrollTop - (viewport.scrollTop % ROW_H) : viewport.scrollTop;
+  rowsEl.style.transform = `translateY(${offset}px)`;
+  const totalW = columns.reduce((a, c) => a + c.width, 0);
+  rowsEl.style.width = `${totalW}px`;
+  let html = "";
+  for (let i = first; i < Math.min(count, first + n); i++) {
+    const r = cache.get(i);
+    html += `<div class="row${sel.has(i) ? " sel" : ""}" data-i="${i}">`;
+    for (const c of columns) {
+      html += `<div class="cell${c.num ? " num" : ""}" style="width:${c.width}px">${r ? c.render(r) : ""}</div>`;
+    }
+    html += "</div>";
+  }
+  rowsEl.innerHTML = html;
+  ensureRows(first, n);
+}
+
+viewport.addEventListener("scroll", () => {
+  head.scrollLeft = viewport.scrollLeft;
+  render();
+});
+new ResizeObserver(() => render()).observe(viewport);
+
+// ------------------------------------------------------------------ header: sort and resize
+
+function renderHead() {
+  head.innerHTML = columns
+    .map(
+      (c) =>
+        `<div class="hcell${c.key === sort ? " sorted" : ""}${c.key === sort && desc ? " desc" : ""}${c.num ? " num" : ""}" data-k="${c.key}" style="width:${c.width}px">${c.title}<span class="grip" data-k="${c.key}"></span></div>`,
+    )
+    .join("");
+}
+
+head.addEventListener("click", (ev) => {
+  const t = ev.target as HTMLElement;
+  if (t.classList.contains("grip")) return;
+  const k = (t.closest(".hcell") as HTMLElement | null)?.dataset.k as SortKey | undefined;
+  if (!k) return;
+  if (k === sort) desc = !desc;
+  else {
+    sort = k;
+    desc = k === "size" || k === "modified" || k === "created"; // newest / largest first
+  }
+  renderHead();
+  runSearch();
+});
+
+head.addEventListener("mousedown", (ev) => {
+  const t = ev.target as HTMLElement;
+  if (!t.classList.contains("grip")) return;
+  ev.preventDefault();
+  const col = columns.find((c) => c.key === t.dataset.k)!;
+  const x0 = ev.clientX;
+  const w0 = col.width;
+  const move = (e: MouseEvent) => {
+    col.width = Math.max(40, w0 + e.clientX - x0);
+    renderHead();
+    render();
+  };
+  const up = () => {
+    window.removeEventListener("mousemove", move);
+    window.removeEventListener("mouseup", up);
+    localStorage.setItem("colWidths", JSON.stringify(Object.fromEntries(columns.map((c) => [c.key, c.width]))));
+  };
+  window.addEventListener("mousemove", move);
+  window.addEventListener("mouseup", up);
+});
+
+// ------------------------------------------------------------------ selection and opening
+
+let selTimer = 0;
+function selectionChanged() {
+  render();
+  clearTimeout(selTimer);
+  selTimer = window.setTimeout(async () => {
+    if (sel.size === 0) {
+      $("st-sel").textContent = "";
+      return;
+    }
+    const idx = [...sel].slice(0, 200_000);
+    const bytes = await invoke<number | null>("selection_size", { generation: gen, indices: idx });
+    if (bytes != null) $("st-sel").textContent = `選択 ${sel.size.toLocaleString("ja-JP")} 件 / ${fmtBytes(bytes)}`;
+  }, 120);
+}
+
+function selectTo(i: number, ev: { shiftKey: boolean; ctrlKey: boolean }) {
+  i = Math.max(0, Math.min(count - 1, i));
+  if (i < 0) return;
+  if (ev.shiftKey && anchor >= 0) {
+    if (!ev.ctrlKey) sel.clear();
+    for (let k = Math.min(anchor, i); k <= Math.max(anchor, i); k++) sel.add(k);
+  } else if (ev.ctrlKey) {
+    if (sel.has(i)) sel.delete(i);
+    else sel.add(i);
+    anchor = i;
+  } else {
+    sel.clear();
+    sel.add(i);
+    anchor = i;
+  }
+  cursor = i;
+  scrollIntoView(i);
+  selectionChanged();
+}
+
+function scrollIntoView(i: number) {
+  if (count * ROW_H > MAX_PX) {
+    const vh = viewport.clientHeight;
+    const visible = Math.ceil(vh / ROW_H);
+    const f = firstRow();
+    if (i < f || i >= f + visible - 1) {
+      const target = Math.max(0, i - Math.floor(visible / 2));
+      viewport.scrollTop = (target / Math.max(1, count - visible)) * (MAX_PX - vh);
+    }
+    return;
+  }
+  const top = i * ROW_H;
+  if (top < viewport.scrollTop) viewport.scrollTop = top;
+  else if (top + ROW_H > viewport.scrollTop + viewport.clientHeight) viewport.scrollTop = top + ROW_H - viewport.clientHeight;
+}
+
+function openSelected() {
+  if (sel.size) invoke("open_items", { generation: gen, indices: [...sel].sort((a, b) => a - b) });
+}
+
+rowsEl.addEventListener("mousedown", (ev) => {
+  const r = (ev.target as HTMLElement).closest(".row") as HTMLElement | null;
+  if (!r) return;
+  viewport.focus();
+  selectTo(Number(r.dataset.i), ev);
+});
+rowsEl.addEventListener("dblclick", () => openSelected());
+
+viewport.addEventListener("keydown", (ev) => {
+  const page = Math.max(1, Math.floor(viewport.clientHeight / ROW_H) - 1);
+  const moves: Record<string, number> = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page };
+  if (ev.key in moves) {
+    ev.preventDefault();
+    selectTo((cursor < 0 ? -1 : cursor) + moves[ev.key], ev);
+  } else if (ev.key === "Home") {
+    ev.preventDefault();
+    selectTo(0, ev);
+  } else if (ev.key === "End") {
+    ev.preventDefault();
+    selectTo(count - 1, ev);
+  } else if (ev.key === "Enter") {
+    ev.preventDefault();
+    if (ev.ctrlKey && cursor >= 0) invoke("reveal_item", { generation: gen, index: cursor });
+    else openSelected();
+  } else if (ev.key === "a" && ev.ctrlKey) {
+    ev.preventDefault();
+    sel.clear();
+    for (let i = 0; i < count; i++) sel.add(i);
+    selectionChanged();
+  } else if (ev.key.length === 1 && !ev.ctrlKey && !ev.altKey) {
+    q.focus(); // typing in the list goes to the search box
+  }
+});
+
+q.addEventListener("input", () => runSearch());
+q.addEventListener("keydown", (ev) => {
+  if (ev.key === "ArrowDown" || ev.key === "Enter") {
+    ev.preventDefault();
+    viewport.focus();
+    if (count) selectTo(0, { shiftKey: false, ctrlKey: false });
+  } else if (ev.key === "Escape") {
+    q.value = "";
+    runSearch();
+  }
+});
+
+// ------------------------------------------------------------------ status bar
+
+function stateText(t: TargetStatus): string {
+  switch (t.state) {
+    case "idle":
+      return t.skipped_last_scan ? `完了（スキップ ${t.skipped_last_scan} 件）` : "完了";
+    case "queued":
+      return "待機中";
+    case "scanning":
+      return `走査中 ${t.entries.toLocaleString("ja-JP")} 件`;
+    case "degraded":
+      return "一部更新失敗（前回のインデックスを使用）";
+    case "disabled":
+      return "無効";
+    case "offline":
+      return `オフライン: ${t.message}`;
+    case "failed":
+      return `失敗: ${t.message}`;
+  }
+}
+
+let lastStatus: Status | null = null;
+function onStatus(s: Status) {
+  lastStatus = s;
+  $("st-total").textContent = `インデックス ${s.total.toLocaleString("ja-JP")} 件`;
+  const scanning = s.targets.filter((t) => t.state === "scanning" || t.state === "queued");
+  const problems = s.targets.filter((t) => t.state === "offline" || t.state === "failed" || t.state === "degraded");
+  let text = "";
+  if (scanning.length) {
+    const n = scanning.reduce((a, t) => a + (t.state === "scanning" ? t.entries : 0), 0);
+    text = `更新中 ${scanning.length} 対象 / ${n.toLocaleString("ja-JP")} 件走査`;
+  } else if (problems.length) {
+    text = `要確認 ${problems.length} 対象`;
+  }
+  $("st-scan").textContent = text;
+  $("st-scan").title = s.targets.map((t) => `${t.path}: ${stateText(t)}`).join("\n");
+  $("btn-cancel").hidden = !s.scanning;
+  if (dlg.open) renderTargets();
+}
+
+$("btn-cancel").addEventListener("click", () => invoke("cancel_scan", { path: null }));
+$("btn-rescan").addEventListener("click", () => invoke("rescan", { path: null }));
+
+// ------------------------------------------------------------------ targets and exclusions dialog
+
+const dlg = $<HTMLDialogElement>("dlg-targets");
+let draft: Settings | null = null;
+
+const scheduleOptions: [string, Schedule][] = [
+  ["毎日 3:00", { kind: "daily", hour: 3, minute: 0 }],
+  ["1時間ごと", { kind: "interval", hours: 1 }],
+  ["6時間ごと", { kind: "interval", hours: 6 }],
+  ["更新しない（手動のみ）", { kind: "never" }],
+];
+const schedKey = (s: Schedule) => JSON.stringify(s);
+
+function renderTargets() {
+  if (!draft) return;
+  const byPath = new Map((lastStatus?.targets ?? []).map((t) => [t.path.toLowerCase(), t]));
+  $("targets-body").innerHTML = draft.targets
+    .map((t, i) => {
+      const st = byPath.get(t.path.toLowerCase());
+      const opts = scheduleOptions
+        .map(([label, s]) => `<option value='${esc(schedKey(s))}'${schedKey(s) === schedKey(t.schedule) ? " selected" : ""}>${label}</option>`)
+        .join("");
+      const custom = scheduleOptions.some(([, s]) => schedKey(s) === schedKey(t.schedule))
+        ? ""
+        : `<option value='${esc(schedKey(t.schedule))}' selected>${esc(schedKey(t.schedule))}</option>`;
+      return `<tr>
+        <td><input type="checkbox" data-en="${i}" ${t.enabled ? "checked" : ""}></td>
+        <td class="path">${esc(t.path)}</td>
+        <td><select data-sch="${i}">${opts}${custom}</select></td>
+        <td>${st ? st.entries.toLocaleString("ja-JP") : ""}</td>
+        <td>${st ? esc(stateText(st)) : "未保存"}</td>
+        <td><button type="button" data-scan="${esc(t.path)}">今すぐ更新</button> <button type="button" data-del="${i}">削除</button></td>
+      </tr>`;
+    })
+    .join("");
+}
+
+$("targets-body").addEventListener("change", (ev) => {
+  const t = ev.target as HTMLInputElement;
+  if (!draft) return;
+  if (t.dataset.en) draft.targets[+t.dataset.en].enabled = t.checked;
+  if (t.dataset.sch) draft.targets[+t.dataset.sch].schedule = JSON.parse(t.value);
+});
+$("targets-body").addEventListener("click", (ev) => {
+  const t = ev.target as HTMLElement;
+  if (!draft) return;
+  if (t.dataset.del) {
+    draft.targets.splice(+t.dataset.del, 1);
+    renderTargets();
+  }
+  if (t.dataset.scan) invoke("rescan", { path: t.dataset.scan });
+});
+
+const lines = (s: string) =>
+  s
+    .split(/\r?\n/)
+    .map((l) => l.trim().replace(/^"|"$/g, "").trim())
+    .filter(Boolean);
+
+$("btn-targets").addEventListener("click", async () => {
+  draft = await invoke<Settings>("get_settings");
+  lastStatus = await invoke<Status>("status");
+  $<HTMLTextAreaElement>("targets-add").value = "";
+  $<HTMLInputElement>("ex-hidden").checked = draft.exclusions.exclude_hidden;
+  $<HTMLInputElement>("ex-system").checked = draft.exclusions.exclude_system;
+  $<HTMLTextAreaElement>("ex-folders").value = draft.exclusions.folders.join("\n");
+  $<HTMLTextAreaElement>("ex-patterns").value = draft.exclusions.patterns.join("\n");
+  $<HTMLInputElement>("pf-local").value = String(draft.performance.local_threads);
+  $<HTMLInputElement>("pf-share").value = String(draft.performance.per_share_threads);
+  $<HTMLInputElement>("pf-timeout").value = String(draft.performance.network_timeout_secs);
+  renderTargets();
+  dlg.showModal();
+});
+
+$("btn-save").addEventListener("click", async () => {
+  if (!draft) return;
+  for (const p of lines($<HTMLTextAreaElement>("targets-add").value)) {
+    const path = p.replace(/[\\/]+$/, "") + (/^[A-Za-z]:$/.test(p.replace(/[\\/]+$/, "")) ? "\\" : "");
+    if (draft.targets.some((t) => t.path.toLowerCase() === path.toLowerCase())) continue;
+    const unc = path.startsWith("\\\\") || path.startsWith("//");
+    draft.targets.push({
+      path,
+      enabled: true,
+      include_subfolders: true,
+      schedule: unc ? { kind: "daily", hour: 3, minute: 0 } : { kind: "interval", hours: 1 },
+    });
+  }
+  draft.exclusions.exclude_hidden = $<HTMLInputElement>("ex-hidden").checked;
+  draft.exclusions.exclude_system = $<HTMLInputElement>("ex-system").checked;
+  draft.exclusions.folders = [...new Set(lines($<HTMLTextAreaElement>("ex-folders").value))];
+  draft.exclusions.patterns = [...new Set(lines($<HTMLTextAreaElement>("ex-patterns").value))];
+  const num = (id: string, lo: number, hi: number, d: number) => {
+    const v = Number($<HTMLInputElement>(id).value);
+    return Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.round(v))) : d;
+  };
+  draft.performance.local_threads = num("pf-local", 1, 64, 8);
+  draft.performance.per_share_threads = num("pf-share", 1, 32, 4);
+  draft.performance.network_threads = Math.max(draft.performance.network_threads, draft.performance.per_share_threads);
+  draft.performance.network_timeout_secs = num("pf-timeout", 1, 300, 15);
+  try {
+    await invoke("set_settings", { settings: draft });
+    dlg.close();
+  } catch (e) {
+    alert(`保存できませんでした: ${e}`);
+  }
+});
+$("btn-log").addEventListener("click", () => invoke("open_log"));
+
+// ------------------------------------------------------------------ start
+
+listen<EngineEvent>("engine", (ev) => {
+  const e = ev.payload;
+  if (e.type === "search_done") onSearchDone(e);
+  else if (e.type === "index_changed") runSearch(true);
+  else if (e.type === "status") onStatus(e);
+});
+
+renderHead();
+invoke<Status>("status").then(onStatus);
+runSearch();
+q.focus();

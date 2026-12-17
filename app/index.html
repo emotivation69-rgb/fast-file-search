@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FastFileSearch</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <header class="toolbar">
+      <input id="q" type="search" placeholder="検索（スペースで AND、!語 で除外、*.pdf、&quot;フレーズ&quot;）" autocomplete="off" spellcheck="false" autofocus />
+      <button id="btn-targets" title="検索対象と除外の設定">対象・除外</button>
+    </header>
+    <div id="table">
+      <div id="head"></div>
+      <div id="viewport" tabindex="0">
+        <div id="spacer"></div>
+        <div id="rows"></div>
+      </div>
+    </div>
+    <footer class="statusbar">
+      <span id="st-total">インデックス 0 件</span>
+      <span id="st-hits">0 件ヒット</span>
+      <span id="st-sel"></span>
+      <span id="st-time"></span>
+      <span class="grow"></span>
+      <span id="st-scan"></span>
+      <button id="btn-cancel" hidden>キャンセル</button>
+      <button id="btn-rescan" title="すべての対象を今すぐ更新">すべて更新</button>
+    </footer>
+
+    <dialog id="dlg-targets">
+      <form method="dialog" class="dlg">
+        <h2>検索対象</h2>
+        <table class="targets">
+          <thead><tr><th>有効</th><th>パス</th><th>更新</th><th>件数</th><th>状態</th><th></th></tr></thead>
+          <tbody id="targets-body"></tbody>
+        </table>
+        <label>対象を追加（パスを貼り付け。複数行で一括追加。例: <code>\\192.168.0.10\Share</code>、<code>D:\</code>）</label>
+        <textarea id="targets-add" rows="2" spellcheck="false"></textarea>
+
+        <h2>除外</h2>
+        <label><input type="checkbox" id="ex-hidden" /> 隠しファイルとフォルダを除外する</label>
+        <label><input type="checkbox" id="ex-system" /> システムファイルとフォルダを除外する</label>
+        <label>除外フォルダ（1行に1つ。貼り付けで追加できます）</label>
+        <textarea id="ex-folders" rows="7" spellcheck="false"></textarea>
+        <label>除外パターン（1行に1つ。例: <code>node_modules</code>、<code>*.tmp</code>）</label>
+        <textarea id="ex-patterns" rows="3" spellcheck="false"></textarea>
+
+        <h2>パフォーマンス</h2>
+        <div class="perf">
+          <label>ローカル同時スレッド <input type="number" id="pf-local" min="1" max="64" /></label>
+          <label>共有あたり同時スレッド <input type="number" id="pf-share" min="1" max="32" /></label>
+          <label>ネットワーク応答待ち上限（秒） <input type="number" id="pf-timeout" min="1" max="300" /></label>
+        </div>
+        <div class="dlg-buttons">
+          <button type="button" id="btn-log">スキャンログを開く</button>
+          <span class="grow"></span>
+          <button value="cancel">キャンセル</button>
+          <button type="button" id="btn-save" class="primary">保存</button>
+        </div>
+      </form>
+    </dialog>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

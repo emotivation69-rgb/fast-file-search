@@ -1,0 +1,213 @@
+//! User settings: what to index, what to exclude, how often to refresh.
+
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Schedule {
+    /// Refresh every day at the given local time.
+    Daily { hour: u8, minute: u8 },
+    /// Refresh every `hours` hours.
+    Interval { hours: u32 },
+    /// Only refresh when the user asks.
+    Never,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Target {
+    /// `C:\`, `D:\Work` or `\\192.168.0.10\Share`.
+    pub path: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default = "yes")]
+    pub include_subfolders: bool,
+    pub schedule: Schedule,
+}
+
+impl Target {
+    pub fn is_network(&self) -> bool {
+        is_unc(&self.path)
+    }
+}
+
+pub fn is_unc(p: &str) -> bool {
+    p.starts_with(r"\\") || p.starts_with("//")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Exclusions {
+    pub exclude_hidden: bool,
+    pub exclude_system: bool,
+    /// Folders skipped with everything under them. `%USERPROFILE%` and other
+    /// environment variables are expanded when the scan starts.
+    pub folders: Vec<String>,
+    /// Name patterns (`*` and `?`), matched against file and folder names.
+    pub patterns: Vec<String>,
+}
+
+impl Default for Exclusions {
+    /// Same defaults most Everything users set up by hand.
+    fn default() -> Self {
+        Exclusions {
+            exclude_hidden: true,
+            exclude_system: true,
+            folders: vec![
+                r"C:\Program Files".into(),
+                r"C:\Program Files (x86)".into(),
+                r"C:\ProgramData".into(),
+                r"C:\Windows".into(),
+                r"%USERPROFILE%\AppData".into(),
+            ],
+            patterns: vec![],
+        }
+    }
+}
+
+impl Exclusions {
+    /// Add folders pasted as text: one path per line, quotes and blanks ignored,
+    /// duplicates (case-insensitive) skipped. Returns how many were added.
+    pub fn add_pasted_folders(&mut self, text: &str) -> usize {
+        let mut added = 0;
+        for line in text.lines() {
+            let p = line.trim().trim_matches('"').trim();
+            if p.is_empty() {
+                continue;
+            }
+            let p = p.trim_end_matches(['\\', '/']).to_string();
+            let p = if p.ends_with(':') { format!("{p}\\") } else { p };
+            if !self.folders.iter().any(|f| f.eq_ignore_ascii_case(&p)) {
+                self.folders.push(p);
+                added += 1;
+            }
+        }
+        added
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Performance {
+    /// Parallel directory listings across all local targets.
+    pub local_threads: usize,
+    /// Parallel directory listings across all network targets.
+    pub network_threads: usize,
+    /// Parallel directory listings against one network share.
+    pub per_share_threads: usize,
+    /// A network directory listing that takes longer is abandoned and logged.
+    pub network_timeout_secs: u64,
+    /// Time allowed for the TCP 445 reachability probe before a share is skipped.
+    pub probe_timeout_ms: u64,
+}
+
+impl Default for Performance {
+    fn default() -> Self {
+        Performance { local_threads: 8, network_threads: 16, per_share_threads: 4, network_timeout_secs: 15, probe_timeout_ms: 2000 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Settings {
+    pub targets: Vec<Target>,
+    #[serde(default)]
+    pub exclusions: Exclusions,
+    #[serde(default)]
+    pub performance: Performance,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            targets: vec![Target {
+                path: r"C:\".into(),
+                enabled: true,
+                include_subfolders: true,
+                schedule: Schedule::Interval { hours: 1 },
+            }],
+            exclusions: Exclusions::default(),
+            performance: Performance::default(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(path: &Path) -> Settings {
+        match std::fs::read_to_string(path) {
+            Ok(t) => serde_json::from_str(&t).unwrap_or_else(|e| {
+                tracing::warn!("settings unreadable ({e}), using defaults");
+                Settings::default()
+            }),
+            Err(_) => Settings::default(),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self).expect("serializable"))?;
+        std::fs::rename(tmp, path)
+    }
+}
+
+/// Expand `%NAME%` environment variables (Windows style).
+pub fn expand_env(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(a) = rest.find('%') {
+        out.push_str(&rest[..a]);
+        let after = &rest[a + 1..];
+        match after.find('%') {
+            Some(b) => {
+                let name = &after[..b];
+                match std::env::var(name) {
+                    Ok(v) if !name.is_empty() => out.push_str(&v),
+                    _ => {
+                        out.push('%');
+                        out.push_str(name);
+                        out.push('%');
+                    }
+                }
+                rest = &after[b + 1..];
+            }
+            None => {
+                out.push_str(&rest[a..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paste_adds_unique_lines() {
+        let mut e = Exclusions { folders: vec![r"C:\Windows".into()], ..Default::default() };
+        let n = e.add_pasted_folders("\"C:\\Users\\Owner\\BeckyData\"\r\n\r\nc:\\windows\\\nD:\n");
+        assert_eq!(n, 2);
+        assert_eq!(e.folders, vec![r"C:\Windows", r"C:\Users\Owner\BeckyData", r"D:\"]);
+    }
+
+    #[test]
+    fn env_expansion() {
+        std::env::set_var("FFS_TEST_HOME", r"C:\Users\x");
+        assert_eq!(expand_env(r"%FFS_TEST_HOME%\AppData"), r"C:\Users\x\AppData");
+        assert_eq!(expand_env("%NOPE_FFS%\\a"), "%NOPE_FFS%\\a");
+        assert_eq!(expand_env("50%"), "50%");
+    }
+
+    #[test]
+    fn settings_roundtrip() {
+        let s = Settings::default();
+        let j = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&j).unwrap(), s);
+    }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "ffs-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Index, scanner and search engine for fast-file-search (UI independent)"
+
+[dependencies]
+arc-swap = "1"
+crossbeam-channel = "0.5"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+memchr = "2"
+parking_lot = "0.12"
+crc32fast = "1"
+tracing = "0.1"
+jiff = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_IO", "Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+tempfile = "3"
