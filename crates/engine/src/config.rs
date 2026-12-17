@@ -105,6 +105,42 @@ impl Default for Performance {
     }
 }
 
+/// One entry of the type drop-down, also usable as `<macro_name>:` in queries.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TypeFilter {
+    pub label: String,
+    pub macro_name: String,
+    pub extensions: Vec<String>,
+}
+
+fn tf(label: &str, macro_name: &str, exts: &str) -> TypeFilter {
+    TypeFilter { label: label.into(), macro_name: macro_name.into(), extensions: exts.split_whitespace().map(String::from).collect() }
+}
+
+/// Same groups as Everything's built-in filters.
+pub fn default_filters() -> Vec<TypeFilter> {
+    vec![
+        tf("ドキュメント", "doc", "pdf doc docx docm dot dotx rtf odt txt md csv tsv xls xlsx xlsm xlsb xlt xltx ods ppt pptx pptm pps ppsx odp htm html mht mhtml xml json ini log chm epub vsd vsdx"),
+        tf("画像", "pic", "jpg jpeg jpe png gif webp bmp svg ico tif tiff heic heif avif psd raw cr2 nef arw dng tga pcx wmf emf"),
+        tf("動画", "video", "mp4 m4v mkv avi mov wmv flv f4v webm mpg mpeg mpe m2v m2ts mts ts vob 3gp 3g2 ogv asf rm rmvb divx"),
+        tf("音声", "audio", "mp3 wav wma aac m4a flac ogg opus ape aif aiff alac mid midi amr ac3 dts mka ra"),
+        tf("圧縮ファイル", "zip", "zip 7z rar lzh lha cab tar gz tgz bz2 xz zst z arj iso jar"),
+        tf("実行ファイル", "exe", "exe msi msp bat cmd com scr ps1 vbs"),
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Hotkeys {
+    /// Global shortcut that opens a new search window, e.g. `Ctrl+Alt+F`. Empty = none.
+    pub new_window: String,
+}
+
+impl Default for Hotkeys {
+    fn default() -> Self {
+        Hotkeys { new_window: "Ctrl+Alt+F".into() }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
     pub targets: Vec<Target>,
@@ -112,6 +148,10 @@ pub struct Settings {
     pub exclusions: Exclusions,
     #[serde(default)]
     pub performance: Performance,
+    #[serde(default = "default_filters")]
+    pub filters: Vec<TypeFilter>,
+    #[serde(default)]
+    pub hotkeys: Hotkeys,
 }
 
 fn yes() -> bool {
@@ -129,6 +169,8 @@ impl Default for Settings {
             }],
             exclusions: Exclusions::default(),
             performance: Performance::default(),
+            filters: default_filters(),
+            hotkeys: Hotkeys::default(),
         }
     }
 }

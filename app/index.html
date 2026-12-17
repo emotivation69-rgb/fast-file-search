@@ -8,8 +8,14 @@
   </head>
   <body>
     <header class="toolbar">
-      <input id="q" type="search" placeholder="検索（スペースで AND、!語 で除外、*.pdf、&quot;フレーズ&quot;）" autocomplete="off" spellcheck="false" autofocus />
-      <button id="btn-targets" title="検索対象と除外の設定">対象・除外</button>
+      <input id="q" type="search" placeholder="検索（例: 見積 ext:xlsx dm:thismonth、folder:名前、size:>10mb、*.doc | *.pdf、!backup）" autocomplete="off" spellcheck="false" autofocus />
+      <select id="filter" title="対象の種別"></select>
+      <button id="opt-case" class="toggle" title="大文字と小文字を区別">Aa</button>
+      <button id="opt-ww" class="toggle" title="単語単位で一致">ab|</button>
+      <button id="opt-regex" class="toggle" title="正規表現">.*</button>
+      <button id="opt-path" class="toggle" title="フルパスを対象に検索">パス</button>
+      <button id="btn-new" title="新規検索ウインドウ">＋</button>
+      <button id="btn-targets" title="検索対象・除外・キー割り当て">設定</button>
     </header>
     <div id="table">
       <div id="head"></div>
@@ -46,6 +52,12 @@
         <textarea id="ex-folders" rows="7" spellcheck="false"></textarea>
         <label>除外パターン（1行に1つ。例: <code>node_modules</code>、<code>*.tmp</code>）</label>
         <textarea id="ex-patterns" rows="3" spellcheck="false"></textarea>
+
+        <h2>キー割り当て</h2>
+        <label>新規検索ウインドウ（欄をクリックしてキーを押す。Backspace で解除）
+          <input id="hk-new" type="text" readonly placeholder="なし" class="hotkey" />
+        </label>
+        <p class="hint">ホットキーはどのアプリを使っていても有効です。アプリはタスクトレイに常駐し、ウインドウを閉じても検索インデックスは保持されます。</p>
 
         <h2>パフォーマンス</h2>
         <div class="perf">

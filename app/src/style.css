@@ -50,3 +50,9 @@ dialog { width: min(920px, 92vw); max-height: 90vh; border: 1px solid var(--line
 .dlg-buttons { display: flex; gap: 8px; margin-top: 10px; }
 .primary { font-weight: 600; }
 code { font-family: Consolas, monospace; }
+
+.toolbar select { font: inherit; }
+.toggle { min-width: 34px; }
+.toggle.on { background: var(--sel); border-color: #2563eb; }
+.hotkey { width: 240px; font: inherit; padding: 3px 6px; }
+.hint { color: var(--muted); margin: 2px 0; font-size: 12px; }

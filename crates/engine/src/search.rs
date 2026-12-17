@@ -1,13 +1,11 @@
 //! Parallel search over an index snapshot.
 //!
-//! Phase 1 syntax: space separated terms are ANDed; `"..."` keeps spaces;
-//! `*` and `?` match the whole name; a term containing `\` or `/` is matched
-//! against the full path; `!term` or `-term` excludes. The full Everything
-//! compatible grammar replaces [`Query::parse`] in Phase 2.
+//! The query language lives in [`crate::query`]; this module runs a compiled
+//! query over every segment in parallel and sorts the hits.
 
 use crate::cancel::CancelToken;
-use crate::segment::{fold, Segment, SEP};
-use crate::wildcard;
+use crate::query::Compiled;
+use crate::segment::Segment;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -92,98 +90,13 @@ pub enum SortKey {
     Ext,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum Term {
-    Contains(String),
-    Wildcard(String),
-    PathContains(String),
-    PathWildcard(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct Query {
-    must: Vec<Term>,
-    must_not: Vec<Term>,
-}
-
-impl Query {
-    pub fn parse(text: &str) -> Query {
-        let mut q = Query::default();
-        for raw in split_terms(text) {
-            let (neg, t) = match raw.strip_prefix('!').or_else(|| raw.strip_prefix('-')) {
-                Some(rest) if !rest.is_empty() => (true, rest.to_string()),
-                _ => (false, raw),
-            };
-            let t = fold(&t);
-            if t.is_empty() {
-                continue;
-            }
-            let is_path = t.contains(['\\', '/']);
-            let t = if is_path { t.replace(['\\', '/'], &SEP.to_string()) } else { t };
-            let term = match (is_path, wildcard::has_wildcard(&t)) {
-                (false, false) => Term::Contains(t),
-                (false, true) => Term::Wildcard(t),
-                (true, false) => Term::PathContains(t),
-                (true, true) => Term::PathWildcard(t),
-            };
-            if neg {
-                q.must_not.push(term)
-            } else {
-                q.must.push(term)
-            }
-        }
-        q
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.must.is_empty() && self.must_not.is_empty()
-    }
-
-    fn matches(&self, seg: &Segment, i: usize) -> bool {
-        // Cheap name terms first, path terms (which build a string) last.
-        let name = seg.folded_name(i);
-        let mut path: Option<String> = None;
-        let mut test = |t: &Term| match t {
-            Term::Contains(s) => memchr::memmem::find(name.as_bytes(), s.as_bytes()).is_some(),
-            Term::Wildcard(p) => wildcard::matches(p, name),
-            Term::PathContains(s) => {
-                let p = path.get_or_insert_with(|| fold(&seg.full_path(i)));
-                memchr::memmem::find(p.as_bytes(), s.as_bytes()).is_some()
-            }
-            Term::PathWildcard(w) => wildcard::matches(w, path.get_or_insert_with(|| fold(&seg.full_path(i)))),
-        };
-        self.must.iter().all(&mut test) && !self.must_not.iter().any(&mut test)
-    }
-}
-
-fn split_terms(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quoted = false;
-    for c in text.chars() {
-        match c {
-            '"' => quoted = !quoted,
-            c if c.is_whitespace() && !quoted => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            c => cur.push(c),
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
 const CHUNK: usize = 16 * 1024;
 
 /// Run `query`, sorted by `key`. Returns `None` when cancelled part way.
-pub fn run(snap: &Snapshot, query: &Query, key: SortKey, descending: bool, cancel: &CancelToken) -> Option<Vec<Hit>> {
+pub fn run(snap: &Snapshot, query: &Compiled, key: SortKey, descending: bool, cancel: &CancelToken) -> Option<Vec<Hit>> {
     let mut hits: Vec<Hit> = if key == SortKey::Name {
         let order = snap.name_order();
-        if query.is_empty() {
+        if query.matches_all() {
             order.as_ref().clone()
         } else {
             let parts: Vec<Option<Vec<Hit>>> = order
@@ -258,8 +171,13 @@ mod tests {
         Snapshot::new(vec![Arc::new(s)])
     }
 
+    fn cq(q: &str) -> Compiled {
+        let f = crate::config::default_filters();
+        crate::query::compile(q, "", &crate::query::Ctx { filters: &f, now: jiff::Zoned::now(), options: Default::default() })
+    }
+
     fn names(sn: &Snapshot, q: &str, key: SortKey, desc: bool) -> Vec<String> {
-        run(sn, &Query::parse(q), key, desc, &CancelToken::new())
+        run(sn, &cq(q), key, desc, &CancelToken::new())
             .unwrap()
             .into_iter()
             .map(|h| { let (s, i) = sn.get(h); format!("{}|{}", s.name(i), s.size[i]) })
@@ -283,7 +201,7 @@ mod tests {
         let sn = snap();
         let c = CancelToken::new();
         c.cancel();
-        assert!(run(&sn, &Query::parse("x"), SortKey::Size, false, &c).is_none());
+        assert!(run(&sn, &cq("x"), SortKey::Size, false, &c).is_none());
     }
 }
 
@@ -315,7 +233,9 @@ mod bench {
         println!("name order build: {:?}", t.elapsed());
         for (q, k) in [("", SortKey::Name), ("report", SortKey::Name), ("見積 12", SortKey::Name), ("*.pdf", SortKey::Size), ("ph", SortKey::Modified), ("zzz", SortKey::Name)] {
             let t = Instant::now();
-            let n = run(&sn, &Query::parse(q), k, false, &CancelToken::new()).unwrap().len();
+            let f = crate::config::default_filters();
+            let c = crate::query::compile(q, "", &crate::query::Ctx { filters: &f, now: jiff::Zoned::now(), options: Default::default() });
+            let n = run(&sn, &c, k, false, &CancelToken::new()).unwrap().len();
             println!("{q:>10} {k:?}: {n} hits in {:?}", t.elapsed());
         }
     }

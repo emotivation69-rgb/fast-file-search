@@ -3,29 +3,53 @@
 
 //! Thin Tauri shell around `ffs-engine`. Every command returns immediately:
 //! the engine does its work on its own threads and reports through events.
+//! The app stays in the notification area; a global hotkey or the tray icon
+//! opens a new search window, each with its own results.
+
+mod shell;
 
 use ffs_engine::config::Settings;
-use ffs_engine::{Engine, Event, Row, SortKey, Status};
-use std::sync::OnceLock;
-use tauri::{AppHandle, Emitter, Manager, State};
+use ffs_engine::{Engine, Event, Options, Row, SortKey, Status};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, Window};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 struct App {
     engine: Engine,
+    hotkey: Mutex<String>,
+}
+
+static NEXT_WINDOW: AtomicU32 = AtomicU32::new(1);
+
+/// Each window searches independently; its label gives its session number.
+fn session_of(w: &Window) -> u32 {
+    session_of_label(w.label())
+}
+
+fn session_of_label(label: &str) -> u32 {
+    label.strip_prefix('w').and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+fn label_of(session: u32) -> String {
+    if session == 0 { "main".into() } else { format!("w{session}") }
 }
 
 #[tauri::command]
-fn search(app: State<App>, text: String, sort: SortKey, descending: bool) -> u64 {
-    app.engine.search(&text, sort, descending)
+fn search(window: Window, app: State<App>, text: String, filter: String, options: Options, sort: SortKey, descending: bool) -> u64 {
+    app.engine.search(session_of(&window), &text, &filter, options, sort, descending)
 }
 
 #[tauri::command]
-fn rows(app: State<App>, generation: u64, start: usize, count: usize) -> Option<Vec<Row>> {
-    app.engine.rows(generation, start, count.min(2000))
+fn rows(window: Window, app: State<App>, generation: u64, start: usize, count: usize) -> Option<Vec<Row>> {
+    app.engine.rows(session_of(&window), generation, start, count.min(2000))
 }
 
 #[tauri::command]
-fn selection_size(app: State<App>, generation: u64, indices: Vec<usize>) -> Option<u64> {
-    app.engine.size_of(generation, &indices)
+fn selection_size(window: Window, app: State<App>, generation: u64, indices: Vec<usize>) -> Option<u64> {
+    app.engine.size_of(session_of(&window), generation, &indices)
 }
 
 #[tauri::command]
@@ -48,29 +72,76 @@ fn get_settings(app: State<App>) -> Settings {
     app.engine.settings()
 }
 
+/// Save settings. Returns an error message when the hotkey could not be registered
+/// (the rest of the settings are saved anyway).
 #[tauri::command]
-fn set_settings(app: State<App>, settings: Settings) -> Result<(), String> {
-    app.engine.set_settings(settings).map_err(|e| e.to_string())
+fn set_settings(handle: AppHandle, app: State<App>, settings: Settings) -> Result<(), String> {
+    let hotkey = settings.hotkeys.new_window.clone();
+    app.engine.set_settings(settings).map_err(|e| e.to_string())?;
+    register_hotkey(&handle, &app, &hotkey)
+}
+
+fn paths(window: &Window, app: &App, generation: u64, indices: &[usize]) -> Result<Vec<String>, String> {
+    app.engine.paths(session_of(window), generation, indices).ok_or_else(|| "results changed".to_string())
 }
 
 /// Open the selected items with their default program (or Explorer for folders).
 #[tauri::command]
-fn open_items(app: State<App>, generation: u64, indices: Vec<usize>) -> Result<(), String> {
-    let paths = app.engine.paths(generation, &indices).ok_or("results changed")?;
+fn open_items(window: Window, app: State<App>, generation: u64, indices: Vec<usize>) -> Result<(), String> {
+    let p = paths(&window, &app, generation, &indices)?;
     // Opening a file on a slow share can block inside the shell: never on the UI thread.
-    std::thread::spawn(move || {
-        for p in paths.iter().take(32) {
-            shell::open(p);
-        }
-    });
+    std::thread::spawn(move || p.iter().take(32).for_each(|x| shell::open(x)));
     Ok(())
 }
 
 #[tauri::command]
-fn reveal_item(app: State<App>, generation: u64, index: usize) -> Result<(), String> {
-    let p = app.engine.paths(generation, &[index]).and_then(|v| v.into_iter().next()).ok_or("results changed")?;
-    std::thread::spawn(move || shell::reveal(&p));
+fn reveal_item(window: Window, app: State<App>, generation: u64, index: usize) -> Result<(), String> {
+    let p = paths(&window, &app, generation, &[index])?;
+    std::thread::spawn(move || p.iter().for_each(|x| shell::reveal(x)));
     Ok(())
+}
+
+#[tauri::command]
+fn copy_items(window: Window, app: State<App>, generation: u64, indices: Vec<usize>, full: bool) -> Result<(), String> {
+    let p = paths(&window, &app, generation, &indices)?;
+    let text: Vec<String> = p.iter().map(|x| if full { x.clone() } else { file_name(x) }).collect();
+    shell::copy_text(&text.join("\r\n"));
+    Ok(())
+}
+
+fn file_name(p: &str) -> String {
+    p.rsplit(['\\', '/']).next().unwrap_or(p).to_string()
+}
+
+/// Right-click menu: Explorer's own menu with our items on top.
+#[tauri::command]
+fn context_menu(window: Window, app: State<App>, generation: u64, indices: Vec<usize>) -> Result<(), String> {
+    let p = paths(&window, &app, generation, &indices)?;
+    if p.is_empty() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+    #[cfg(not(windows))]
+    let hwnd = 0isize;
+    window
+        .run_on_main_thread(move || {
+            let pick = shell::context_menu(hwnd, &p);
+            match pick {
+                Some(shell::OwnCommand::Open) => {
+                    let p = p.clone();
+                    std::thread::spawn(move || p.iter().take(32).for_each(|x| shell::open(x)));
+                }
+                Some(shell::OwnCommand::OpenFolder) => {
+                    let first = p[0].clone();
+                    std::thread::spawn(move || shell::reveal(&first));
+                }
+                Some(shell::OwnCommand::CopyName) => shell::copy_text(&p.iter().map(|x| file_name(x)).collect::<Vec<_>>().join("\r\n")),
+                Some(shell::OwnCommand::CopyPath) => shell::copy_text(&p.join("\r\n")),
+                None => {}
+            }
+        })
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -79,49 +150,104 @@ fn open_log(app: State<App>) {
     std::thread::spawn(move || shell::open(&p));
 }
 
-mod shell {
-    #[cfg(windows)]
-    pub fn open(path: &str) {
-        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-        let (verb, file) = (w("open"), w(path));
-        unsafe {
-            ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+#[tauri::command]
+fn new_window(handle: AppHandle) {
+    open_search_window(&handle);
+}
+
+fn open_search_window(handle: &AppHandle) {
+    let n = NEXT_WINDOW.fetch_add(1, Ordering::SeqCst);
+    let h = handle.clone();
+    // Window creation must happen on the main thread.
+    let _ = handle.run_on_main_thread(move || {
+        if let Ok(w) = WebviewWindowBuilder::new(&h, label_of(n), WebviewUrl::App("index.html".into()))
+            .title("FastFileSearch")
+            .inner_size(1200.0, 760.0)
+            .min_inner_size(640.0, 360.0)
+            .build()
+        {
+            let _ = w.set_focus();
         }
-    }
+    });
+}
 
-    #[cfg(windows)]
-    pub fn reveal(path: &str) {
-        use std::os::windows::process::CommandExt;
-        // raw_arg keeps the quotes exactly as explorer expects them.
-        let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{path}\"")).spawn();
+fn register_hotkey(handle: &AppHandle, app: &App, hotkey: &str) -> Result<(), String> {
+    let gs = handle.global_shortcut();
+    let mut current = app.hotkey.lock().unwrap();
+    if !current.is_empty() {
+        let _ = gs.unregister(current.as_str());
+        current.clear();
     }
-
-    #[cfg(not(windows))]
-    pub fn open(path: &str) {
-        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    let hotkey = hotkey.trim();
+    if hotkey.is_empty() {
+        return Ok(());
     }
-
-    #[cfg(not(windows))]
-    pub fn reveal(path: &str) {
-        let dir = std::path::Path::new(path).parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
-    }
+    gs.on_shortcut(hotkey, |app, _sc, ev| {
+        if ev.state == ShortcutState::Pressed {
+            open_search_window(app);
+        }
+    })
+    .map_err(|e| format!("ホットキー「{hotkey}」を登録できませんでした（他のアプリが使用中の可能性があります）: {e}"))?;
+    *current = hotkey.to_string();
+    Ok(())
 }
 
 fn main() {
     static HANDLE: OnceLock<AppHandle> = OnceLock::new();
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
+        // A second launch (or a shortcut click) opens a new window in the running app.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| open_search_window(app)))
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             HANDLE.set(app.handle().clone()).ok();
             let data_dir = app.path().app_local_data_dir()?;
             let engine = Engine::start(&data_dir, |ev: Event| {
-                if let Some(h) = HANDLE.get() {
-                    let _ = h.emit("engine", ev);
+                let Some(h) = HANDLE.get() else { return };
+                match &ev {
+                    // Search results go only to the window that asked.
+                    Event::SearchDone { session, .. } => {
+                        let _ = h.emit_to(label_of(*session), "engine", ev);
+                    }
+                    _ => {
+                        let _ = h.emit("engine", ev);
+                    }
                 }
             });
-            app.manage(App { engine });
+            let hotkey = engine.settings().hotkeys.new_window;
+            app.manage(App { engine, hotkey: Mutex::new(String::new()) });
+            let state = app.state::<App>();
+            if let Err(e) = register_hotkey(app.handle(), &state, &hotkey) {
+                tracing::warn!("{e}");
+            }
+
+            let new = MenuItem::with_id(app, "new", "新規検索ウインドウ", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "終了", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&new, &quit])?;
+            TrayIconBuilder::with_id("tray")
+                .icon(app.default_window_icon().cloned().expect("app icon"))
+                .tooltip("FastFileSearch")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, ev| match ev.id().as_ref() {
+                    "new" => open_search_window(app),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, ev| {
+                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev {
+                        // Bring back an open window, or open one if all were closed.
+                        let app = tray.app_handle();
+                        match app.webview_windows().into_values().max_by_key(|w| session_of_label(w.label())) {
+                            Some(w) => {
+                                let _ = w.unminimize();
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                            None => open_search_window(app),
+                        }
+                    }
+                })
+                .build(app)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -135,8 +261,19 @@ fn main() {
             set_settings,
             open_items,
             reveal_item,
-            open_log
+            copy_items,
+            context_menu,
+            open_log,
+            new_window
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running FastFileSearch");
+        .build(tauri::generate_context!())
+        .expect("error while building FastFileSearch");
+    app.run(|handle, ev| match ev {
+        // Closing the last window keeps the app in the notification area.
+        RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
+        RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } => {
+            handle.state::<App>().engine.close_session(session_of_label(&label));
+        }
+        _ => {}
+    });
 }

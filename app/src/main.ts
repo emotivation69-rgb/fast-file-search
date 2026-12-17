@@ -37,7 +37,15 @@ interface Status {
 
 type Schedule = { kind: "daily"; hour: number; minute: number } | { kind: "interval"; hours: number } | { kind: "never" };
 
+interface TypeFilter {
+  label: string;
+  macro_name: string;
+  extensions: string[];
+}
+
 interface Settings {
+  filters: TypeFilter[];
+  hotkeys: { new_window: string };
   targets: { path: string; enabled: boolean; include_subfolders: boolean; schedule: Schedule }[];
   exclusions: { exclude_hidden: boolean; exclude_system: boolean; folders: string[]; patterns: string[] };
   performance: {
@@ -50,7 +58,7 @@ interface Settings {
 }
 
 type EngineEvent =
-  | { type: "search_done"; generation: number; count: number; total: number; elapsed_ms: number }
+  | { type: "search_done"; session: number; generation: number; count: number; total: number; elapsed_ms: number; incomplete: boolean }
   | { type: "index_changed"; total: number }
   | ({ type: "status" } & Status);
 
@@ -119,15 +127,51 @@ let cursor = -1;
 
 // ------------------------------------------------------------------ search
 
+const filterSel = $<HTMLSelectElement>("filter");
+const options = { case: false, regex: false, path: false, whole_word: false };
+const toggles: [string, keyof typeof options][] = [
+  ["opt-case", "case"],
+  ["opt-ww", "whole_word"],
+  ["opt-regex", "regex"],
+  ["opt-path", "path"],
+];
+Object.assign(options, JSON.parse(localStorage.getItem("options") || "{}"));
+for (const [id, k] of toggles) {
+  const b = $(id);
+  b.classList.toggle("on", options[k]);
+  b.addEventListener("click", () => {
+    options[k] = !options[k];
+    b.classList.toggle("on", options[k]);
+    localStorage.setItem("options", JSON.stringify(options));
+    runSearch();
+    q.focus();
+  });
+}
+
+function fillFilters(filters: TypeFilter[]) {
+  const keep = filterSel.value || localStorage.getItem("filter") || "";
+  filterSel.innerHTML =
+    `<option value="">すべて</option><option value="folder">フォルダのみ</option><option value="file">ファイルのみ</option>` +
+    filters.map((f) => `<option value="${esc(f.macro_name)}">${esc(f.label)}</option>`).join("");
+  filterSel.value = [...filterSel.options].some((o) => o.value === keep) ? keep : "";
+}
+filterSel.addEventListener("change", () => {
+  localStorage.setItem("filter", filterSel.value);
+  runSearch();
+  q.focus();
+});
+
 async function runSearch(keep = false) {
   keepScroll = keep;
   localStorage.setItem("sort", sort);
   localStorage.setItem("desc", desc ? "1" : "0");
-  wantedGen = await invoke<number>("search", { text: q.value, sort, descending: desc });
+  wantedGen = await invoke<number>("search", { text: q.value, filter: filterSel.value, options, sort, descending: desc });
 }
 
-function onSearchDone(e: { generation: number; count: number; total: number; elapsed_ms: number }) {
+function onSearchDone(e: { generation: number; count: number; total: number; elapsed_ms: number; incomplete: boolean }) {
   if (e.generation < wantedGen) return; // an older search; a newer one is on its way
+  q.classList.toggle("invalid", e.incomplete);
+  q.title = e.incomplete ? "書きかけの条件は無視して検索しています" : "";
   gen = e.generation;
   count = e.count;
   cache.clear();
@@ -269,8 +313,15 @@ head.addEventListener("mousedown", (ev) => {
 // ------------------------------------------------------------------ selection and opening
 
 let selTimer = 0;
+function paintSelection() {
+  for (const el of rowsEl.children as HTMLCollectionOf<HTMLElement>) {
+    el.classList.toggle("sel", sel.has(Number(el.dataset.i)));
+  }
+}
+
 function selectionChanged() {
-  render();
+  // Only restyle the rows: rebuilding them would swallow the second click of a double-click.
+  paintSelection();
   clearTimeout(selTimer);
   selTimer = window.setTimeout(async () => {
     if (sel.size === 0) {
@@ -325,11 +376,36 @@ function openSelected() {
 
 rowsEl.addEventListener("mousedown", (ev) => {
   const r = (ev.target as HTMLElement).closest(".row") as HTMLElement | null;
-  if (!r) return;
+  if (!r || ev.button !== 0) return;
   viewport.focus();
-  selectTo(Number(r.dataset.i), ev);
+  const i = Number(r.dataset.i);
+  if (ev.detail >= 2 && sel.has(i)) {
+    openSelected();
+    return;
+  }
+  selectTo(i, ev);
 });
-rowsEl.addEventListener("dblclick", () => openSelected());
+
+function showContextMenu() {
+  if (!sel.size) return;
+  const indices = [...sel].sort((a, b) => a - b).slice(0, 256);
+  invoke("context_menu", { generation: gen, indices });
+}
+
+rowsEl.addEventListener("contextmenu", (ev) => {
+  ev.preventDefault();
+  const r = (ev.target as HTMLElement).closest(".row") as HTMLElement | null;
+  if (!r) return;
+  const i = Number(r.dataset.i);
+  if (!sel.has(i)) selectTo(i, { shiftKey: false, ctrlKey: false });
+  viewport.focus();
+  showContextMenu();
+});
+// No browser menu anywhere except text fields.
+document.addEventListener("contextmenu", (ev) => {
+  const t = ev.target as HTMLElement;
+  if (!(t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement)) ev.preventDefault();
+});
 
 viewport.addEventListener("keydown", (ev) => {
   const page = Math.max(1, Math.floor(viewport.clientHeight / ROW_H) - 1);
@@ -347,6 +423,12 @@ viewport.addEventListener("keydown", (ev) => {
     ev.preventDefault();
     if (ev.ctrlKey && cursor >= 0) invoke("reveal_item", { generation: gen, index: cursor });
     else openSelected();
+  } else if (ev.key === "ContextMenu" || (ev.key === "F10" && ev.shiftKey)) {
+    ev.preventDefault();
+    showContextMenu();
+  } else if (ev.key === "c" && ev.ctrlKey && sel.size) {
+    ev.preventDefault();
+    invoke("copy_items", { generation: gen, indices: [...sel].sort((a, b) => a - b), full: !ev.shiftKey });
   } else if (ev.key === "a" && ev.ctrlKey) {
     ev.preventDefault();
     sel.clear();
@@ -479,6 +561,7 @@ $("btn-targets").addEventListener("click", async () => {
   $<HTMLInputElement>("ex-system").checked = draft.exclusions.exclude_system;
   $<HTMLTextAreaElement>("ex-folders").value = draft.exclusions.folders.join("\n");
   $<HTMLTextAreaElement>("ex-patterns").value = draft.exclusions.patterns.join("\n");
+  $<HTMLInputElement>("hk-new").value = draft.hotkeys.new_window;
   $<HTMLInputElement>("pf-local").value = String(draft.performance.local_threads);
   $<HTMLInputElement>("pf-share").value = String(draft.performance.per_share_threads);
   $<HTMLInputElement>("pf-timeout").value = String(draft.performance.network_timeout_secs);
@@ -511,14 +594,34 @@ $("btn-save").addEventListener("click", async () => {
   draft.performance.per_share_threads = num("pf-share", 1, 32, 4);
   draft.performance.network_threads = Math.max(draft.performance.network_threads, draft.performance.per_share_threads);
   draft.performance.network_timeout_secs = num("pf-timeout", 1, 300, 15);
+  draft.hotkeys.new_window = $<HTMLInputElement>("hk-new").value;
   try {
     await invoke("set_settings", { settings: draft });
+    fillFilters(draft.filters);
     dlg.close();
   } catch (e) {
-    alert(`保存できませんでした: ${e}`);
+    alert(`${e}`);
   }
 });
 $("btn-log").addEventListener("click", () => invoke("open_log"));
+
+// Hotkey capture: press the combination while the field has focus.
+const hk = $<HTMLInputElement>("hk-new");
+hk.addEventListener("keydown", (ev) => {
+  ev.preventDefault();
+  if (ev.key === "Backspace" || ev.key === "Delete") {
+    hk.value = "";
+    return;
+  }
+  if (["Control", "Alt", "Shift", "Meta"].includes(ev.key)) return;
+  let key = ev.code;
+  if (key.startsWith("Key")) key = key.slice(3);
+  else if (key.startsWith("Digit")) key = key.slice(5);
+  const mods = [ev.ctrlKey && "Ctrl", ev.altKey && "Alt", ev.shiftKey && "Shift", ev.metaKey && "Super"].filter(Boolean);
+  if (!mods.length && !/^F\d+$/.test(key)) return; // a bare letter would steal normal typing
+  hk.value = [...mods, key].join("+");
+});
+$("btn-new").addEventListener("click", () => invoke("new_window"));
 
 // ------------------------------------------------------------------ start
 
@@ -531,5 +634,8 @@ listen<EngineEvent>("engine", (ev) => {
 
 renderHead();
 invoke<Status>("status").then(onStatus);
-runSearch();
+invoke<Settings>("get_settings").then((s) => {
+  fillFilters(s.filters);
+  runSearch();
+});
 q.focus();

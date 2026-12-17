@@ -7,7 +7,8 @@ use crate::config::{Schedule, Settings, Target};
 use crate::fsys::{now_filetime, FILETIME_UNIX_EPOCH};
 use crate::persist;
 use crate::scan::{self, CompiledExclusions, ScanOptions, ScanOutcome, ScanProgress, SkipReason};
-use crate::search::{self, Hit, Query, Snapshot, SortKey};
+use crate::query;
+use crate::search::{self, Hit, Snapshot, SortKey};
 use crate::segment::Segment;
 use arc_swap::ArcSwap;
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -24,7 +25,7 @@ use std::time::{Duration, Instant};
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     /// A search finished; rows can now be read with [`Engine::rows`].
-    SearchDone { generation: u64, count: usize, total: usize, elapsed_ms: u64 },
+    SearchDone { session: u32, generation: u64, count: usize, total: usize, elapsed_ms: u64, incomplete: bool },
     /// A scan finished or the set of targets changed: run the search again.
     IndexChanged { total: usize },
     /// Scan state changed (sent at most a few times per second).
@@ -83,8 +84,11 @@ struct ResultSet {
 }
 
 struct QueryReq {
+    session: u32,
     generation: u64,
     text: String,
+    filter: String,
+    options: query::Options,
     sort: SortKey,
     descending: bool,
     cancel: CancelToken,
@@ -108,9 +112,10 @@ struct Inner {
     settings: RwLock<Settings>,
     segments: Mutex<HashMap<String, Arc<Segment>>>,
     snapshot: ArcSwap<Snapshot>,
-    results: ArcSwap<ResultSet>,
+    /// Latest results per search window.
+    results: Mutex<HashMap<u32, Arc<ResultSet>>>,
     generation: AtomicU64,
-    current_query: Mutex<CancelToken>,
+    current_query: Mutex<HashMap<u32, CancelToken>>,
     query_tx: Sender<QueryReq>,
     running: Mutex<HashMap<String, RunningScan>>,
     info: Mutex<HashMap<String, TargetInfo>>,
@@ -150,9 +155,9 @@ impl Engine {
             settings: RwLock::new(settings),
             segments: Mutex::new(HashMap::new()),
             snapshot: ArcSwap::new(empty.clone()),
-            results: ArcSwap::new(Arc::new(ResultSet { generation: 0, snapshot: empty, hits: vec![] })),
+            results: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
-            current_query: Mutex::new(CancelToken::new()),
+            current_query: Mutex::new(HashMap::new()),
             query_tx,
             running: Mutex::new(HashMap::new()),
             info: Mutex::new(HashMap::new()),
@@ -208,47 +213,70 @@ impl Engine {
 
     // ---------------------------------------------------------------- search
 
-    /// Start a search and return its generation number. Any older search still
-    /// running is cancelled; its result is never delivered.
-    pub fn search(&self, text: &str, sort: SortKey, descending: bool) -> u64 {
+    /// Start a search for window `session` and return its generation number.
+    /// That window's older search, if still running, is cancelled and never
+    /// delivered. `filter` is the type drop-down (`""`, `file`, `folder`, `doc`...).
+    pub fn search(&self, session: u32, text: &str, filter: &str, options: query::Options, sort: SortKey, descending: bool) -> u64 {
         let generation = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let cancel = CancelToken::new();
-        let old = std::mem::replace(&mut *self.inner.current_query.lock(), cancel.clone());
-        old.cancel();
-        let _ = self.inner.query_tx.send(QueryReq { generation, text: text.to_string(), sort, descending, cancel });
+        if let Some(old) = self.inner.current_query.lock().insert(session, cancel.clone()) {
+            old.cancel();
+        }
+        let _ = self.inner.query_tx.send(QueryReq { session, generation, text: text.to_string(), filter: filter.to_string(), options, sort, descending, cancel });
         generation
     }
 
-    fn query_loop(&self, rx: Receiver<QueryReq>) {
-        while let Ok(mut req) = rx.recv() {
-            // Only the newest request matters.
-            while let Ok(newer) = rx.try_recv() {
-                req = newer;
-            }
-            if req.cancel.is_cancelled() {
-                continue;
-            }
-            let t0 = Instant::now();
-            let snap = self.inner.snapshot.load_full();
-            let q = Query::parse(&req.text);
-            let Some(hits) = search::run(&snap, &q, req.sort, req.descending, &req.cancel) else { continue };
-            if req.generation != self.inner.generation.load(Ordering::SeqCst) {
-                continue;
-            }
-            let count = hits.len();
-            let total = snap.total();
-            self.inner.results.store(Arc::new(ResultSet { generation: req.generation, snapshot: snap, hits }));
-            (self.inner.on_event)(Event::SearchDone { generation: req.generation, count, total, elapsed_ms: t0.elapsed().as_millis() as u64 });
+    /// Forget a closed window's results.
+    pub fn close_session(&self, session: u32) {
+        if let Some(c) = self.inner.current_query.lock().remove(&session) {
+            c.cancel();
         }
+        self.inner.results.lock().remove(&session);
+    }
+
+    fn query_loop(&self, rx: Receiver<QueryReq>) {
+        while let Ok(first) = rx.recv() {
+            // Only the newest request of each window matters.
+            let mut latest: Vec<QueryReq> = vec![first];
+            while let Ok(newer) = rx.try_recv() {
+                latest.retain(|r| r.session != newer.session);
+                latest.push(newer);
+            }
+            for req in latest {
+                if req.cancel.is_cancelled() {
+                    continue;
+                }
+                let t0 = Instant::now();
+                let snap = self.inner.snapshot.load_full();
+                let filters = self.inner.settings.read().filters.clone();
+                let q = query::compile(&req.text, &req.filter, &query::Ctx { filters: &filters, now: jiff::Zoned::now(), options: req.options });
+                let Some(hits) = search::run(&snap, &q, req.sort, req.descending, &req.cancel) else { continue };
+                if req.cancel.is_cancelled() {
+                    continue;
+                }
+                let count = hits.len();
+                let total = snap.total();
+                self.inner.results.lock().insert(req.session, Arc::new(ResultSet { generation: req.generation, snapshot: snap, hits }));
+                (self.inner.on_event)(Event::SearchDone {
+                    session: req.session,
+                    generation: req.generation,
+                    count,
+                    total,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    incomplete: q.incomplete,
+                });
+            }
+        }
+    }
+
+    fn result(&self, session: u32, generation: u64) -> Option<Arc<ResultSet>> {
+        self.inner.results.lock().get(&session).filter(|r| r.generation == generation).cloned()
     }
 
     /// Rows `start..start+count` of search `generation`. `None` when that
     /// search has been superseded (the UI should wait for the next result).
-    pub fn rows(&self, generation: u64, start: usize, count: usize) -> Option<Vec<Row>> {
-        let r = self.inner.results.load();
-        if r.generation != generation {
-            return None;
-        }
+    pub fn rows(&self, session: u32, generation: u64, start: usize, count: usize) -> Option<Vec<Row>> {
+        let r = self.result(session, generation)?;
         let end = (start + count).min(r.hits.len());
         Some(
             r.hits
@@ -272,20 +300,14 @@ impl Engine {
     }
 
     /// Full paths of the given result rows (for open, copy, export).
-    pub fn paths(&self, generation: u64, indices: &[usize]) -> Option<Vec<String>> {
-        let r = self.inner.results.load();
-        if r.generation != generation {
-            return None;
-        }
+    pub fn paths(&self, session: u32, generation: u64, indices: &[usize]) -> Option<Vec<String>> {
+        let r = self.result(session, generation)?;
         Some(indices.iter().filter_map(|&k| r.hits.get(k)).map(|&h| { let (s, i) = r.snapshot.get(h); s.full_path(i) }).collect())
     }
 
     /// Sum of file sizes of the given result rows.
-    pub fn size_of(&self, generation: u64, indices: &[usize]) -> Option<u64> {
-        let r = self.inner.results.load();
-        if r.generation != generation {
-            return None;
-        }
+    pub fn size_of(&self, session: u32, generation: u64, indices: &[usize]) -> Option<u64> {
+        let r = self.result(session, generation)?;
         Some(indices.iter().filter_map(|&k| r.hits.get(k)).map(|&h| { let (s, i) = r.snapshot.get(h); s.size[i] }).sum())
     }
 
@@ -565,7 +587,7 @@ fn is_due(schedule: &Schedule, last: Option<i64>, now: &jiff::Zoned) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Exclusions, Performance};
+    use crate::config::Exclusions;
     use crate::fsys::unix_to_filetime;
 
     fn zoned(s: &str) -> jiff::Zoned {
@@ -598,7 +620,7 @@ mod tests {
         let s = Settings {
             targets: vec![Target { path: tree.path().to_string_lossy().into(), enabled: true, include_subfolders: true, schedule: Schedule::Never }],
             exclusions: Exclusions { exclude_hidden: false, exclude_system: false, folders: vec![], patterns: vec![] },
-            performance: Performance::default(),
+            ..Settings::default()
         };
         s.save(&data.path().join("settings.json")).unwrap();
 
@@ -614,7 +636,7 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "scan did not finish");
         }
-        let g = eng.search("見積", SortKey::Name, false);
+        let g = eng.search(1, "見積 ext:xlsx", "", Default::default(), SortKey::Name, false);
         loop {
             if let Ok(Event::SearchDone { generation, count, .. }) = rx.recv_timeout(Duration::from_secs(5)) {
                 if generation == g {
@@ -623,11 +645,12 @@ mod tests {
                 }
             }
         }
-        let rows = eng.rows(g, 0, 10).unwrap();
+        let rows = eng.rows(1, g, 0, 10).unwrap();
         assert_eq!(rows[0].name, "見積書.xlsx");
         assert_eq!(rows[0].size, 3);
         assert!(rows[0].folder.ends_with("sub"));
-        assert!(eng.rows(g + 1, 0, 10).is_none());
+        assert!(eng.rows(1, g + 1, 0, 10).is_none());
+        assert!(eng.rows(2, g, 0, 10).is_none());
 
         // Restart: the saved index is searchable immediately, before any scan.
         drop(eng);
