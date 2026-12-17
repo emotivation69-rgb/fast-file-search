@@ -3,7 +3,8 @@
 //! come back through the event callback.
 
 use crate::cancel::CancelToken;
-use crate::config::{Schedule, Settings, Target};
+use crate::config::{expand_env, Schedule, Settings, Target};
+use crate::content::{self, ContentHit, ContentJob, ContentProgress};
 use crate::fsys::{now_filetime, FILETIME_UNIX_EPOCH};
 use crate::persist;
 use crate::scan::{self, CompiledExclusions, ScanOptions, ScanOutcome, ScanProgress, SkipReason};
@@ -30,6 +31,21 @@ pub enum Event {
     IndexChanged { total: usize },
     /// Scan state changed (sent at most a few times per second).
     Status(Status),
+    /// Content search progress (a few times per second, and once with `done`).
+    ContentProgress {
+        session: u32,
+        generation: u64,
+        listing: bool,
+        files_total: u64,
+        files_done: u64,
+        hits: u64,
+        errors: u64,
+        elapsed_ms: u64,
+        current: String,
+        done: bool,
+        /// The query or setup could not be used.
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -107,6 +123,12 @@ struct TargetInfo {
 
 type Callback = Arc<dyn Fn(Event) + Send + Sync>;
 
+struct ContentRun {
+    generation: u64,
+    cancel: CancelToken,
+    hits: Arc<Mutex<Vec<ContentHit>>>,
+}
+
 struct Inner {
     data_dir: PathBuf,
     settings: RwLock<Settings>,
@@ -121,6 +143,7 @@ struct Inner {
     info: Mutex<HashMap<String, TargetInfo>>,
     log: Mutex<Option<std::fs::File>>,
     on_event: Callback,
+    content: Mutex<HashMap<u32, ContentRun>>,
 }
 
 #[derive(Clone)]
@@ -163,6 +186,7 @@ impl Engine {
             info: Mutex::new(HashMap::new()),
             log: Mutex::new(log),
             on_event: Arc::new(on_event),
+            content: Mutex::new(HashMap::new()),
         });
         let engine = Engine { inner };
         engine.load_saved();
@@ -232,6 +256,127 @@ impl Engine {
             c.cancel();
         }
         self.inner.results.lock().remove(&session);
+        if let Some(r) = self.inner.content.lock().remove(&session) {
+            r.cancel.cancel();
+        }
+    }
+
+    // ---------------------------------------------------------------- content search
+
+    /// Start a content search for window `session` (cancels its previous one)
+    /// and return its generation. Progress and the end arrive as
+    /// [`Event::ContentProgress`]; hits are read with [`Engine::content_rows`].
+    pub fn content_search(&self, session: u32, file_filter: &str, text: &str, case: bool, regex: bool) -> u64 {
+        let generation = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let cancel = CancelToken::new();
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        if let Some(old) = self.inner.content.lock().insert(session, ContentRun { generation, cancel: cancel.clone(), hits: hits.clone() }) {
+            old.cancel.cancel();
+        }
+        let job = {
+            let s = self.inner.settings.read();
+            let p = &s.performance;
+            ContentJob {
+                roots: s.content.folders.iter().map(|f| expand_env(f.trim())).filter(|f| !f.is_empty()).collect(),
+                file_filter: file_filter.to_string(),
+                text: text.to_string(),
+                case,
+                regex,
+                exclusions: CompiledExclusions::new(&s.exclusions),
+                filters: s.filters.clone(),
+                threads: s.content.threads.clamp(1, 64),
+                network_timeout: Duration::from_secs(p.network_timeout_secs.max(1)),
+                probe_timeout: Duration::from_millis(p.probe_timeout_ms.max(100)),
+                max_bytes: s.content.max_file_mb.max(1) << 20,
+            }
+        };
+        let me = self.clone();
+        let _ = std::thread::Builder::new().name("ffs-content-run".into()).spawn(move || me.content_run(session, generation, job, cancel, hits));
+        generation
+    }
+
+    fn content_run(&self, session: u32, generation: u64, job: ContentJob, cancel: CancelToken, hits: Arc<Mutex<Vec<ContentHit>>>) {
+        let started = Instant::now();
+        let progress = Arc::new(ContentProgress::default());
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let emit = {
+            let on_event = self.inner.on_event.clone();
+            let progress = progress.clone();
+            move |done: bool, error: Option<String>| {
+                on_event(Event::ContentProgress {
+                    session,
+                    generation,
+                    listing: progress.listing.load(Ordering::SeqCst),
+                    files_total: progress.files_total.load(Ordering::Relaxed),
+                    files_done: progress.files_done.load(Ordering::Relaxed),
+                    hits: progress.hits.load(Ordering::Relaxed),
+                    errors: progress.errors.load(Ordering::Relaxed),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    current: progress.current.lock().clone(),
+                    done,
+                    error,
+                })
+            }
+        };
+        let reporter = {
+            let emit = emit.clone();
+            let finished = finished.clone();
+            std::thread::spawn(move || {
+                while !finished.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if !finished.load(Ordering::SeqCst) {
+                        emit(false, None);
+                    }
+                }
+            })
+        };
+        self.log(&format!("content search start: files=\"{}\" text=\"{}\"", job.file_filter, job.text));
+        let me = self.clone();
+        let on_hit: content::HitFn = Arc::new(move |h| hits.lock().push(h));
+        let on_error: content::ErrorFn = Arc::new(move |path: &str, why: &str| me.log(&format!("content skip {path}: {why}")));
+        let result = content::run(&job, &cancel, progress.clone(), on_hit, on_error);
+        finished.store(true, Ordering::SeqCst);
+        let _ = reporter.join();
+        let still_current = self.inner.content.lock().get(&session).is_some_and(|r| r.generation == generation);
+        self.log(&format!(
+            "content search end: {} files, {} hits, {} errors, {} ms{}",
+            progress.files_done.load(Ordering::Relaxed),
+            progress.hits.load(Ordering::Relaxed),
+            progress.errors.load(Ordering::Relaxed),
+            started.elapsed().as_millis(),
+            if cancel.is_cancelled() { " (cancelled)" } else { "" }
+        ));
+        if still_current {
+            emit(true, result.err());
+        }
+    }
+
+    pub fn content_cancel(&self, session: u32) {
+        if let Some(r) = self.inner.content.lock().get(&session) {
+            r.cancel.cancel();
+        }
+    }
+
+    /// Full paths of content hits by index.
+    pub fn content_paths(&self, session: u32, generation: u64, indices: &[usize]) -> Option<Vec<String>> {
+        let hits = {
+            let c = self.inner.content.lock();
+            c.get(&session).filter(|r| r.generation == generation)?.hits.clone()
+        };
+        let h = hits.lock();
+        Some(indices.iter().filter_map(|&i| h.get(i).map(|x| x.path.clone())).collect())
+    }
+
+    /// Hits `start..start+count` of a content search, in the order found.
+    pub fn content_rows(&self, session: u32, generation: u64, start: usize, count: usize) -> Option<Vec<ContentHit>> {
+        let hits = {
+            let c = self.inner.content.lock();
+            let r = c.get(&session).filter(|r| r.generation == generation)?;
+            r.hits.clone()
+        };
+        let h = hits.lock();
+        let end = (start + count).min(h.len());
+        Some(h.get(start.min(end)..end).unwrap_or_default().to_vec())
     }
 
     fn query_loop(&self, rx: Receiver<QueryReq>) {

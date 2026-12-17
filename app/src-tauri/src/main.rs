@@ -9,7 +9,7 @@
 mod shell;
 
 use ffs_engine::config::Settings;
-use ffs_engine::{Engine, Event, Options, Row, SortKey, Status};
+use ffs_engine::{ContentHit, Engine, Event, Options, Row, SortKey, Status};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use tauri::menu::{Menu, MenuItem};
@@ -81,29 +81,47 @@ fn set_settings(handle: AppHandle, app: State<App>, settings: Settings) -> Resul
     register_hotkey(&handle, &app, &hotkey)
 }
 
-fn paths(window: &Window, app: &App, generation: u64, indices: &[usize]) -> Result<Vec<String>, String> {
-    app.engine.paths(session_of(window), generation, indices).ok_or_else(|| "results changed".to_string())
+/// Paths of rows in the file-name list, or in the content list when `source` is `"content"`.
+fn paths(window: &Window, app: &App, generation: u64, indices: &[usize], source: &Option<String>) -> Result<Vec<String>, String> {
+    let s = session_of(window);
+    let p = if source.as_deref() == Some("content") { app.engine.content_paths(s, generation, indices) } else { app.engine.paths(s, generation, indices) };
+    p.ok_or_else(|| "results changed".to_string())
+}
+
+#[tauri::command]
+fn content_search(window: Window, app: State<App>, files: String, text: String, case: bool, regex: bool) -> u64 {
+    app.engine.content_search(session_of(&window), &files, &text, case, regex)
+}
+
+#[tauri::command]
+fn content_cancel(window: Window, app: State<App>) {
+    app.engine.content_cancel(session_of(&window))
+}
+
+#[tauri::command]
+fn content_rows(window: Window, app: State<App>, generation: u64, start: usize, count: usize) -> Option<Vec<ContentHit>> {
+    app.engine.content_rows(session_of(&window), generation, start, count.min(2000))
 }
 
 /// Open the selected items with their default program (or Explorer for folders).
 #[tauri::command]
-fn open_items(window: Window, app: State<App>, generation: u64, indices: Vec<usize>) -> Result<(), String> {
-    let p = paths(&window, &app, generation, &indices)?;
+fn open_items(window: Window, app: State<App>, generation: u64, indices: Vec<usize>, source: Option<String>) -> Result<(), String> {
+    let p = paths(&window, &app, generation, &indices, &source)?;
     // Opening a file on a slow share can block inside the shell: never on the UI thread.
     std::thread::spawn(move || p.iter().take(32).for_each(|x| shell::open(x)));
     Ok(())
 }
 
 #[tauri::command]
-fn reveal_item(window: Window, app: State<App>, generation: u64, index: usize) -> Result<(), String> {
-    let p = paths(&window, &app, generation, &[index])?;
+fn reveal_item(window: Window, app: State<App>, generation: u64, index: usize, source: Option<String>) -> Result<(), String> {
+    let p = paths(&window, &app, generation, &[index], &source)?;
     std::thread::spawn(move || p.iter().for_each(|x| shell::reveal(x)));
     Ok(())
 }
 
 #[tauri::command]
-fn copy_items(window: Window, app: State<App>, generation: u64, indices: Vec<usize>, full: bool) -> Result<(), String> {
-    let p = paths(&window, &app, generation, &indices)?;
+fn copy_items(window: Window, app: State<App>, generation: u64, indices: Vec<usize>, full: bool, source: Option<String>) -> Result<(), String> {
+    let p = paths(&window, &app, generation, &indices, &source)?;
     let text: Vec<String> = p.iter().map(|x| if full { x.clone() } else { file_name(x) }).collect();
     shell::copy_text(&text.join("\r\n"));
     Ok(())
@@ -115,8 +133,8 @@ fn file_name(p: &str) -> String {
 
 /// Right-click menu: Explorer's own menu with our items on top.
 #[tauri::command]
-fn context_menu(window: Window, app: State<App>, generation: u64, indices: Vec<usize>) -> Result<(), String> {
-    let p = paths(&window, &app, generation, &indices)?;
+fn context_menu(window: Window, app: State<App>, generation: u64, indices: Vec<usize>, source: Option<String>) -> Result<(), String> {
+    let p = paths(&window, &app, generation, &indices, &source)?;
     if p.is_empty() {
         return Ok(());
     }
@@ -146,8 +164,8 @@ fn context_menu(window: Window, app: State<App>, generation: u64, indices: Vec<u
 
 /// Start dragging the selected items out of the list (to Explorer, desktop, mail...).
 #[tauri::command]
-fn start_drag(window: Window, app: State<App>, generation: u64, indices: Vec<usize>) -> Result<(), String> {
-    let p = paths(&window, &app, generation, &indices)?;
+fn start_drag(window: Window, app: State<App>, generation: u64, indices: Vec<usize>, source: Option<String>) -> Result<(), String> {
+    let p = paths(&window, &app, generation, &indices, &source)?;
     if p.is_empty() {
         return Ok(());
     }
@@ -219,7 +237,7 @@ fn main() {
                 let Some(h) = HANDLE.get() else { return };
                 match &ev {
                     // Search results go only to the window that asked.
-                    Event::SearchDone { session, .. } => {
+                    Event::SearchDone { session, .. } | Event::ContentProgress { session, .. } => {
                         let _ = h.emit_to(label_of(*session), "engine", ev);
                     }
                     _ => {
@@ -279,7 +297,10 @@ fn main() {
             context_menu,
             start_drag,
             open_log,
-            new_window
+            new_window,
+            content_search,
+            content_cancel,
+            content_rows
         ])
         .build(tauri::generate_context!())
         .expect("error while building FastFileSearch");

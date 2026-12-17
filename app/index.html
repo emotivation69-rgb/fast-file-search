@@ -7,6 +7,11 @@
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
+    <nav class="tabs">
+      <button id="tab-btn-name" class="tab on" title="Ctrl+1">ファイル名検索</button>
+      <button id="tab-btn-content" class="tab" title="Ctrl+2">中身検索</button>
+    </nav>
+    <section id="tab-name" class="tabpage">
     <header class="toolbar">
       <input id="q" type="search" placeholder="検索（例: 見積 ext:xlsx dm:thismonth、folder:名前、size:>10mb、*.doc | *.pdf、!backup）" autocomplete="off" spellcheck="false" autofocus />
       <select id="filter" title="対象の種別"></select>
@@ -15,7 +20,7 @@
       <button id="opt-regex" class="toggle" title="正規表現">.*</button>
       <button id="opt-path" class="toggle" title="フルパスを対象に検索">パス</button>
       <button id="btn-new" title="新規検索ウインドウ">＋</button>
-      <button id="btn-targets" title="検索対象・除外・キー割り当て">設定</button>
+      <button id="btn-targets" title="検索対象・除外・中身検索・表示・キー割り当て">設定</button>
     </header>
     <div id="table">
       <div id="head"></div>
@@ -34,6 +39,35 @@
       <button id="btn-cancel" hidden>キャンセル</button>
       <button id="btn-rescan" title="すべての対象を今すぐ更新">すべて更新</button>
     </footer>
+    </section>
+
+    <section id="tab-content" class="tabpage" hidden>
+      <header class="toolbar ctool">
+        <label class="lbl">対象ファイル</label>
+        <input id="c-files" type="search" placeholder="例: .xlsx .docx　*.txt　ext:csv;log　見積*　（空欄 = すべて）" autocomplete="off" spellcheck="false" />
+        <label class="lbl">探す文字列</label>
+        <input id="c-text" type="search" placeholder="例: 見積 2024（スペース = AND、&quot;語句&quot;、-除外）" autocomplete="off" spellcheck="false" />
+        <button id="c-case" class="toggle" title="大文字と小文字を区別">Aa</button>
+        <button id="c-regex" class="toggle" title="正規表現">.*</button>
+        <button id="c-go" class="primary" title="Enter">検索</button>
+        <button id="c-stop" hidden title="Esc">停止</button>
+      </header>
+      <div class="cfolders">
+        <span class="lbl">検索フォルダ:</span> <span id="c-folders"></span>
+        <button id="c-edit-folders">フォルダ設定</button>
+      </div>
+      <div id="c-head" class="chead">
+        <div class="hcell" style="width:260px">名前</div>
+        <div class="hcell num" style="width:60px">一致行</div>
+        <div class="hcell" style="width:420px">フォルダ</div>
+        <div class="hcell num" style="width:100px">サイズ</div>
+        <div class="hcell" style="width:130px">更新日時</div>
+      </div>
+      <div id="c-list" tabindex="0"><div id="c-rows"></div></div>
+      <div id="c-split"></div>
+      <div id="c-preview"></div>
+      <footer class="statusbar"><span id="c-status">対象ファイルと探す文字列を入れて Enter</span></footer>
+    </section>
 
     <dialog id="dlg-targets">
       <form method="dialog" class="dlg">
@@ -52,6 +86,24 @@
         <textarea id="ex-folders" rows="7" spellcheck="false"></textarea>
         <label>除外パターン（1行に1つ。例: <code>node_modules</code>、<code>*.tmp</code>）</label>
         <textarea id="ex-patterns" rows="3" spellcheck="false"></textarea>
+
+        <h2 id="h-content">中身検索フォルダ</h2>
+        <label>中身検索タブで検索するフォルダ（1行に1つ。<code>\\192.168.0.10\Share\資料</code>、<code>%USERPROFILE%\Documents</code> など）</label>
+        <textarea id="ct-folders" rows="4" spellcheck="false"></textarea>
+        <div class="perf">
+          <label>同時に読むファイル数 <input type="number" id="ct-threads" min="1" max="64" /></label>
+          <label>これより大きいファイルは読まない（MB） <input type="number" id="ct-max" min="1" max="4096" /></label>
+        </div>
+        <p class="hint">除外フォルダ・除外パターンは中身検索にも適用されます。応答しない共有のファイルは「ネットワーク応答待ち上限」で打ち切ってスキャンログに記録します。</p>
+
+        <h2>表示</h2>
+        <label>テーマ
+          <select id="ap-theme">
+            <option value="system">Windows の設定に合わせる</option>
+            <option value="light">ライト</option>
+            <option value="dark">ダーク</option>
+          </select>
+        </label>
 
         <h2>キー割り当て</h2>
         <label>新規検索ウインドウ（欄をクリックしてキーを押す。Backspace で解除）

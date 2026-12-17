@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { initContent, onContentProgress, setContentFolders, focusContent, type ContentProgress } from "./content";
 
 // ------------------------------------------------------------------ types
 
@@ -55,12 +57,17 @@ interface Settings {
     network_timeout_secs: number;
     probe_timeout_ms: number;
   };
+  content: { folders: string[]; max_file_mb: number; threads: number };
+  appearance: { theme: Theme };
 }
+
+type Theme = "system" | "light" | "dark";
 
 type EngineEvent =
   | { type: "search_done"; session: number; generation: number; count: number; total: number; elapsed_ms: number; incomplete: boolean }
   | { type: "index_changed"; total: number }
-  | ({ type: "status" } & Status);
+  | ({ type: "status" } & Status)
+  | ContentProgress;
 
 // ------------------------------------------------------------------ columns
 
@@ -575,7 +582,10 @@ const lines = (s: string) =>
     .map((l) => l.trim().replace(/^"|"$/g, "").trim())
     .filter(Boolean);
 
-$("btn-targets").addEventListener("click", async () => {
+$("btn-targets").addEventListener("click", () => openSettings());
+$("c-edit-folders").addEventListener("click", () => openSettings("h-content"));
+
+async function openSettings(section?: string) {
   draft = await invoke<Settings>("get_settings");
   lastStatus = await invoke<Status>("status");
   $<HTMLTextAreaElement>("targets-add").value = "";
@@ -587,9 +597,17 @@ $("btn-targets").addEventListener("click", async () => {
   $<HTMLInputElement>("pf-local").value = String(draft.performance.local_threads);
   $<HTMLInputElement>("pf-share").value = String(draft.performance.per_share_threads);
   $<HTMLInputElement>("pf-timeout").value = String(draft.performance.network_timeout_secs);
+  $<HTMLTextAreaElement>("ct-folders").value = draft.content.folders.join("\n");
+  $<HTMLInputElement>("ct-threads").value = String(draft.content.threads);
+  $<HTMLInputElement>("ct-max").value = String(draft.content.max_file_mb);
+  $<HTMLSelectElement>("ap-theme").value = draft.appearance.theme;
   renderTargets();
   dlg.showModal();
-});
+  if (section) {
+    $(section).scrollIntoView({ block: "start" });
+    if (section === "h-content") $("ct-folders").focus();
+  }
+}
 
 $("btn-save").addEventListener("click", async () => {
   if (!draft) return;
@@ -617,9 +635,15 @@ $("btn-save").addEventListener("click", async () => {
   draft.performance.network_threads = Math.max(draft.performance.network_threads, draft.performance.per_share_threads);
   draft.performance.network_timeout_secs = num("pf-timeout", 1, 300, 15);
   draft.hotkeys.new_window = $<HTMLInputElement>("hk-new").value;
+  draft.content.folders = [...new Set(lines($<HTMLTextAreaElement>("ct-folders").value))];
+  draft.content.threads = num("ct-threads", 1, 64, 8);
+  draft.content.max_file_mb = num("ct-max", 1, 4096, 100);
+  draft.appearance.theme = $<HTMLSelectElement>("ap-theme").value as Theme;
   try {
     await invoke("set_settings", { settings: draft });
     fillFilters(draft.filters);
+    setContentFolders(draft.content.folders);
+    applyTheme(draft.appearance.theme, true);
     dlg.close();
   } catch (e) {
     alert(`${e}`);
@@ -645,6 +669,51 @@ hk.addEventListener("keydown", (ev) => {
 });
 $("btn-new").addEventListener("click", () => invoke("new_window"));
 
+// ------------------------------------------------------------------ theme
+
+function applyTheme(t: Theme, broadcast = false) {
+  if (t === "system") delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = t;
+  // Title bar and native scrollbars follow too.
+  getCurrentWindow()
+    .setTheme(t === "system" ? null : t)
+    .catch(() => {});
+  if (broadcast) localStorage.setItem("theme", t); // other windows pick it up via "storage"
+}
+window.addEventListener("storage", (ev) => {
+  if (ev.key === "theme" && ev.newValue) applyTheme(ev.newValue as Theme);
+});
+
+// ------------------------------------------------------------------ tabs
+
+type Tab = "name" | "content";
+function showTab(t: Tab) {
+  $("tab-name").hidden = t !== "name";
+  $("tab-content").hidden = t !== "content";
+  $("tab-btn-name").classList.toggle("on", t === "name");
+  $("tab-btn-content").classList.toggle("on", t === "content");
+  localStorage.setItem("tab", t);
+  if (t === "name") {
+    render();
+    q.focus();
+  } else focusContent();
+}
+$("tab-btn-name").addEventListener("click", () => showTab("name"));
+$("tab-btn-content").addEventListener("click", () => showTab("content"));
+document.addEventListener("keydown", (ev) => {
+  if (dlg.open) return;
+  if (ev.ctrlKey && ev.key === "1") {
+    ev.preventDefault();
+    showTab("name");
+  } else if (ev.ctrlKey && ev.key === "2") {
+    ev.preventDefault();
+    showTab("content");
+  } else if (ev.ctrlKey && ev.key === "Tab") {
+    ev.preventDefault();
+    showTab($("tab-name").hidden ? "name" : "content");
+  }
+});
+
 // ------------------------------------------------------------------ start
 
 listen<EngineEvent>("engine", (ev) => {
@@ -652,12 +721,17 @@ listen<EngineEvent>("engine", (ev) => {
   if (e.type === "search_done") onSearchDone(e);
   else if (e.type === "index_changed") runSearch(true);
   else if (e.type === "status") onStatus(e);
+  else if (e.type === "content_progress") onContentProgress(e);
 });
 
+applyTheme((localStorage.getItem("theme") as Theme) || "system");
 renderHead();
+initContent();
 invoke<Status>("status").then(onStatus);
 invoke<Settings>("get_settings").then((s) => {
   fillFilters(s.filters);
+  setContentFolders(s.content.folders);
+  applyTheme(s.appearance.theme);
   runSearch();
 });
-q.focus();
+showTab(localStorage.getItem("tab") === "content" ? "content" : "name");

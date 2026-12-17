@@ -141,6 +141,37 @@ impl Default for Hotkeys {
     }
 }
 
+/// Content search ("grep") tab: its own folders, separate from the index targets.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ContentSettings {
+    /// Folders searched by the content tab (local or UNC, `%VAR%` allowed).
+    pub folders: Vec<String>,
+    /// Larger files are skipped (text files: only the first part is read).
+    pub max_file_mb: u64,
+    /// Files read and searched in parallel.
+    pub threads: usize,
+}
+
+impl Default for ContentSettings {
+    fn default() -> Self {
+        ContentSettings { folders: vec![r"%USERPROFILE%\Documents".into()], max_file_mb: 100, threads: 8 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Appearance {
+    /// `system`, `light` or `dark`.
+    pub theme: String,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Appearance { theme: "system".into() }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
     pub targets: Vec<Target>,
@@ -152,6 +183,10 @@ pub struct Settings {
     pub filters: Vec<TypeFilter>,
     #[serde(default)]
     pub hotkeys: Hotkeys,
+    #[serde(default)]
+    pub content: ContentSettings,
+    #[serde(default)]
+    pub appearance: Appearance,
 }
 
 fn yes() -> bool {
@@ -171,6 +206,8 @@ impl Default for Settings {
             performance: Performance::default(),
             filters: default_filters(),
             hotkeys: Hotkeys::default(),
+            content: ContentSettings::default(),
+            appearance: Appearance::default(),
         }
     }
 }
