@@ -30,7 +30,7 @@ button { font: inherit; padding: 3px 10px; }
 #viewport { flex: 1; overflow-y: auto; overflow-x: auto; position: relative; outline: none; }
 #spacer { width: 1px; }
 #rows { position: absolute; top: 0; left: 0; min-width: 100%; }
-.row { display: flex; height: var(--row-h); line-height: var(--row-h); white-space: nowrap; cursor: default; }
+.row { user-select: none; -webkit-user-drag: none; display: flex; height: var(--row-h); line-height: var(--row-h); white-space: nowrap; cursor: default; }
 .row.sel { background: var(--sel); }
 .cell { padding: 0 8px; overflow: hidden; text-overflow: ellipsis; flex: none; }
 .cell.num { text-align: right; }

@@ -144,6 +144,20 @@ fn context_menu(window: Window, app: State<App>, generation: u64, indices: Vec<u
         .map_err(|e| e.to_string())
 }
 
+/// Start dragging the selected items out of the list (to Explorer, desktop, mail...).
+#[tauri::command]
+fn start_drag(window: Window, app: State<App>, generation: u64, indices: Vec<usize>) -> Result<(), String> {
+    let p = paths(&window, &app, generation, &indices)?;
+    if p.is_empty() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+    #[cfg(not(windows))]
+    let hwnd = 0isize;
+    window.run_on_main_thread(move || shell::drag_out(hwnd, &p)).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn open_log(app: State<App>) {
     let p = app.engine.log_path().to_string_lossy().into_owned();
@@ -263,6 +277,7 @@ fn main() {
             reveal_item,
             copy_items,
             context_menu,
+            start_drag,
             open_log,
             new_window
         ])

@@ -191,6 +191,49 @@ mod imp {
     }
 }
 
+#[cfg(windows)]
+mod drag {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CoTaskMemFree, IDataObject};
+    use windows::Win32::System::Ole::{IDropSource, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{SHCreateDataObject, SHDoDragDrop, SHParseDisplayName};
+
+    /// Drag files out to Explorer, the desktop or another app, exactly like
+    /// dragging from Explorer: same volume moves, other volume copies, Shift and
+    /// Ctrl change it. Must run on the window's UI thread while the button is down.
+    pub fn drag_out(hwnd_raw: isize, paths: &[String]) {
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        unsafe {
+            let mut pidls: Vec<*mut ITEMIDLIST> = Vec::new();
+            for p in paths {
+                let w: Vec<u16> = p.encode_utf16().chain(Some(0)).collect();
+                let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+                if SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None).is_ok() && !pidl.is_null() {
+                    pidls.push(pidl);
+                }
+            }
+            if !pidls.is_empty() {
+                let items: Vec<*const ITEMIDLIST> = pidls.iter().map(|&p| p as *const ITEMIDLIST).collect();
+                if let Ok(data) = SHCreateDataObject::<_, IDataObject>(None, Some(&items), None::<&IDataObject>) {
+                    // The shell supplies the drag image and the default drop source.
+                    let _ = SHDoDragDrop(Some(hwnd), &data, None::<&IDropSource>, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+                }
+            }
+            for p in pidls {
+                CoTaskMemFree(Some(p as *const core::ffi::c_void));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use drag::drag_out;
+
+#[cfg(not(windows))]
+pub fn drag_out(_hwnd: isize, _paths: &[String]) {}
+
 #[cfg(not(windows))]
 mod imp {
     use super::OwnCommand;

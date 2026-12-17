@@ -377,13 +377,35 @@ function openSelected() {
 rowsEl.addEventListener("mousedown", (ev) => {
   const r = (ev.target as HTMLElement).closest(".row") as HTMLElement | null;
   if (!r || ev.button !== 0) return;
+  ev.preventDefault(); // no browser text selection or element drag
   viewport.focus();
   const i = Number(r.dataset.i);
   if (ev.detail >= 2 && sel.has(i)) {
     openSelected();
     return;
   }
-  selectTo(i, ev);
+  // Pressing on an already selected row may start a drag of the whole
+  // selection; a plain click (no movement) still selects just that row.
+  const wasSelected = sel.has(i) && !ev.shiftKey && !ev.ctrlKey;
+  if (!wasSelected) selectTo(i, ev);
+  const x0 = ev.clientX;
+  const y0 = ev.clientY;
+  const move = (e: MouseEvent) => {
+    if (Math.abs(e.clientX - x0) + Math.abs(e.clientY - y0) < 6) return;
+    done();
+    const indices = [...sel].sort((a, b) => a - b).slice(0, 10000);
+    invoke("start_drag", { generation: gen, indices });
+  };
+  const up = () => {
+    done();
+    if (wasSelected) selectTo(i, { shiftKey: false, ctrlKey: false });
+  };
+  const done = () => {
+    window.removeEventListener("mousemove", move);
+    window.removeEventListener("mouseup", up);
+  };
+  window.addEventListener("mousemove", move);
+  window.addEventListener("mouseup", up);
 });
 
 function showContextMenu() {
