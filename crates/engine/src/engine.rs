@@ -497,6 +497,57 @@ impl Engine {
     }
 
     /// Full paths of the given result rows (for open, copy, export).
+    /// Selected rows (`None` = every hit) as CSV (UTF-8 with BOM so Excel
+    /// reads Japanese correctly) or as one full path per line.
+    pub fn export(&self, session: u32, generation: u64, indices: Option<&[usize]>, csv: bool) -> Option<String> {
+        let r = self.result(session, generation)?;
+        let picked: Box<dyn Iterator<Item = &Hit>> = match indices {
+            None => Box::new(r.hits.iter()),
+            Some(ix) => Box::new(ix.iter().filter_map(|&k| r.hits.get(k))),
+        };
+        let tz = jiff::tz::TimeZone::system();
+        let date = |ft: i64| -> String {
+            if ft <= 0 {
+                return String::new();
+            }
+            jiff::Timestamp::from_millisecond(ft_to_ms(ft)).map(|t| t.to_zoned(tz.clone()).strftime("%Y/%m/%d %H:%M:%S").to_string()).unwrap_or_default()
+        };
+        let q = |s: &str| if s.contains([',', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() };
+        let mut out = String::new();
+        if csv {
+            out.push('\u{FEFF}');
+            out.push_str("名前,フォルダ,フルパス,種類,サイズ(バイト),更新日時,作成日時,拡張子\r\n");
+        }
+        for &h in picked {
+            let (s, i) = r.snapshot.get(h);
+            let full = s.full_path(i);
+            if csv {
+                let folder = s.folder_path(i);
+                let row = [
+                    q(s.name(i)),
+                    q(&folder),
+                    q(&full),
+                    (if s.is_dir(i) { "フォルダ" } else { "ファイル" }).to_string(),
+                    if s.is_dir(i) { String::new() } else { s.size[i].to_string() },
+                    date(s.modified[i]),
+                    date(s.created[i]),
+                    q(s.ext(i)),
+                ];
+                out.push_str(&row.join(","));
+            } else {
+                out.push_str(&full);
+            }
+            out.push_str("\r\n");
+        }
+        Some(out)
+    }
+
+    /// Full paths of every hit of a search ("select all").
+    pub fn all_paths(&self, session: u32, generation: u64) -> Option<Vec<String>> {
+        let r = self.result(session, generation)?;
+        Some(r.hits.iter().map(|&h| { let (s, i) = r.snapshot.get(h); s.full_path(i) }).collect())
+    }
+
     pub fn paths(&self, session: u32, generation: u64, indices: &[usize]) -> Option<Vec<String>> {
         let r = self.result(session, generation)?;
         Some(indices.iter().filter_map(|&k| r.hits.get(k)).map(|&h| { let (s, i) = r.snapshot.get(h); s.full_path(i) }).collect())
@@ -1140,5 +1191,45 @@ mod tests {
         drop(eng);
         let eng2 = Engine::start(data.path(), |_| {});
         assert_eq!(eng2.status().total, 3);
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn csv_and_text_export() {
+        let data = tempfile::tempdir().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        std::fs::write(files.path().join("見積,A.txt"), "x").unwrap();
+        std::fs::write(files.path().join("b.txt"), "xy").unwrap();
+        let e = Engine::start(data.path(), |_| {});
+        let mut s = e.settings();
+        s.targets = vec![Target { path: files.path().to_string_lossy().into(), enabled: true, include_subfolders: true, schedule: Schedule::Never, watch: false }];
+        e.set_settings(s).unwrap();
+        for _ in 0..200 {
+            if e.status().total == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let g = e.search(0, "", "", query::Options::default(), SortKey::Name, false);
+        let mut ok = false;
+        for _ in 0..200 {
+            if e.result(0, g).is_some() {
+                ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ok);
+        let csv = e.export(0, g, None, true).unwrap();
+        assert!(csv.starts_with("\u{FEFF}名前,"));
+        assert!(csv.contains("\"見積,A.txt\""), "{csv}");
+        assert_eq!(csv.lines().count(), 3);
+        let txt = e.export(0, g, Some(&[1]), false).unwrap();
+        assert_eq!(txt.lines().count(), 1);
+        assert!(txt.trim_end().ends_with("見積,A.txt"), "{txt}");
     }
 }

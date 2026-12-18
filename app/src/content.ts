@@ -256,7 +256,7 @@ list.addEventListener("mousedown", (ev) => {
 });
 
 function contextMenu() {
-  if (sel.size) invoke("context_menu", { generation: gen, indices: selected().slice(0, 256), source: "content" });
+  if (sel.size) invoke("context_menu", { generation: gen, indices: selected(), source: "content" });
 }
 
 list.addEventListener("contextmenu", (ev) => {

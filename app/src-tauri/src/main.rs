@@ -90,9 +90,17 @@ fn set_settings(handle: AppHandle, app: State<App>, settings: Settings) -> Resul
     register_hotkey(&handle, &app, &hotkey)
 }
 
+/// Index the window sends for "every row" (JavaScript's Number.MAX_SAFE_INTEGER).
+const ALL: usize = (1 << 53) - 1;
+
 /// Paths of rows in the file-name list, or in the content list when `source` is `"content"`.
 fn paths(window: &Window, app: &App, generation: u64, indices: &[usize], source: &Option<String>) -> Result<Vec<String>, String> {
     let s = session_of(window);
+    // A single ALL marker stands for every hit (select all of 1.7M rows would
+    // otherwise send every index over IPC).
+    if indices == [ALL] && source.as_deref() != Some("content") {
+        return app.engine.all_paths(s, generation).ok_or_else(|| "results changed".to_string());
+    }
     let p = if source.as_deref() == Some("content") { app.engine.content_paths(s, generation, indices) } else { app.engine.paths(s, generation, indices) };
     p.ok_or_else(|| "results changed".to_string())
 }
@@ -143,10 +151,27 @@ fn file_name(p: &str) -> String {
 /// Right-click menu: Explorer's own menu with our items on top.
 #[tauri::command]
 fn context_menu(window: Window, app: State<App>, generation: u64, indices: Vec<usize>, source: Option<String>) -> Result<(), String> {
-    let p = paths(&window, &app, generation, &indices, &source)?;
+    // The Explorer menu only needs a few items; the copy commands need them
+    // all, gathered after the pick (off the UI thread) so a right-click on
+    // "select all" stays instant.
+    let few: Vec<usize> = if indices == [ALL] { (0..256).collect() } else { indices.iter().copied().take(256).collect() };
+    let p = paths(&window, &app, generation, &few, &source)?;
     if p.is_empty() {
         return Ok(());
     }
+    let engine = app.engine.clone();
+    let session = session_of(&window);
+    let (export_window, export_engine, export_session, export_indices, export_source) = (window.clone(), engine.clone(), session, indices.clone(), source.clone());
+    let all = move || -> Vec<String> {
+        let r = if indices == [ALL] && source.as_deref() != Some("content") {
+            engine.all_paths(session, generation)
+        } else if source.as_deref() == Some("content") {
+            engine.content_paths(session, generation, &indices)
+        } else {
+            engine.paths(session, generation, &indices)
+        };
+        r.unwrap_or_default()
+    };
     #[cfg(windows)]
     let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
     #[cfg(not(windows))]
@@ -163,8 +188,22 @@ fn context_menu(window: Window, app: State<App>, generation: u64, indices: Vec<u
                     let first = p[0].clone();
                     std::thread::spawn(move || shell::reveal(&first));
                 }
-                Some(shell::OwnCommand::CopyName) => shell::copy_text(&p.iter().map(|x| file_name(x)).collect::<Vec<_>>().join("\r\n")),
-                Some(shell::OwnCommand::CopyPath) => shell::copy_text(&p.join("\r\n")),
+                Some(shell::OwnCommand::CopyName) => {
+                    std::thread::spawn(move || shell::copy_text(&all().iter().map(|x| file_name(x)).collect::<Vec<_>>().join("\r\n")));
+                }
+                Some(shell::OwnCommand::CopyPath) => {
+                    std::thread::spawn(move || shell::copy_text(&all().join("\r\n")));
+                }
+                Some(cmd @ (shell::OwnCommand::ExportCsv | shell::OwnCommand::ExportText)) => {
+                    let csv = cmd == shell::OwnCommand::ExportCsv;
+                    let w = export_window.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let r = export_to_file(w.clone(), export_engine, export_session, generation, export_indices, export_source, csv).await;
+                        if let Err(e) = r {
+                            let _ = w.emit_to(w.label(), "notice", format!("書き出せませんでした: {e}"));
+                        }
+                    });
+                }
                 None => {}
             }
         })
@@ -183,6 +222,49 @@ fn start_drag(window: Window, app: State<App>, generation: u64, indices: Vec<usi
     #[cfg(not(windows))]
     let hwnd = 0isize;
     window.run_on_main_thread(move || shell::drag_out(hwnd, &p)).map_err(|e| e.to_string())
+}
+
+/// Save the selected rows of a list as CSV or a list of full paths.
+async fn export_to_file(window: Window, engine: Engine, session: u32, generation: u64, indices: Vec<usize>, source: Option<String>, csv: bool) -> Result<(), String> {
+    let Some(path) = pick_export(window, csv).await else { return Ok(()) };
+    tauri::async_runtime::spawn_blocking(move || {
+        let text = if source.as_deref() == Some("content") {
+            let p = engine.content_paths(session, generation, &indices).unwrap_or_default();
+            if csv {
+                let mut t = String::from("\u{FEFF}フルパス\r\n");
+                for x in p {
+                    t.push_str(&if x.contains([',', '"']) { format!("\"{}\"", x.replace('"', "\"\"")) } else { x });
+                    t.push_str("\r\n");
+                }
+                t
+            } else {
+                p.join("\r\n") + "\r\n"
+            }
+        } else {
+            let ix = if indices == [ALL] { None } else { Some(indices.as_slice()) };
+            engine.export(session, generation, ix, csv).ok_or("検索結果が変わりました。もう一度選んでください")?
+        };
+        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(windows)]
+async fn pick_export(window: Window, csv: bool) -> Option<std::path::PathBuf> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let d = rfd::FileDialog::new().set_parent(&window).set_title("検索結果の書き出し");
+        let d = if csv { d.add_filter("CSV（Excel で開けます）", &["csv"]).set_file_name("検索結果.csv") } else { d.add_filter("テキスト", &["txt"]).set_file_name("検索結果.txt") };
+        d.save_file()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[cfg(not(windows))]
+async fn pick_export(_window: Window, _csv: bool) -> Option<std::path::PathBuf> {
+    None
 }
 
 /// Ask where to save, then write settings + indexes there. `None` = cancelled.

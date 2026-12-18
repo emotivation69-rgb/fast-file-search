@@ -603,10 +603,17 @@ rowsEl.addEventListener("mousedown", (ev) => {
   window.addEventListener("mouseup", up);
 });
 
+/** Selected rows in order; "everything" is sent as a single marker. */
+function selectedIndices(): number[] {
+  if (count > 0 && sel.size === count) return [Number.MAX_SAFE_INTEGER];
+  return [...sel].sort((a, b) => a - b);
+}
+
 function showContextMenu() {
   if (!sel.size) return;
-  const indices = [...sel].sort((a, b) => a - b).slice(0, 256);
-  invoke("context_menu", { generation: gen, indices });
+  // Every selected item: the Explorer part of the menu uses the first 256,
+  // our copy commands use them all.
+  invoke("context_menu", { generation: gen, indices: selectedIndices() });
 }
 
 rowsEl.addEventListener("contextmenu", (ev) => {
@@ -645,7 +652,7 @@ viewport.addEventListener("keydown", (ev) => {
     showContextMenu();
   } else if (ev.key === "c" && ev.ctrlKey && sel.size) {
     ev.preventDefault();
-    invoke("copy_items", { generation: gen, indices: [...sel].sort((a, b) => a - b), full: !ev.shiftKey });
+    invoke("copy_items", { generation: gen, indices: selectedIndices(), full: !ev.shiftKey });
   } else if (ev.key === "a" && ev.ctrlKey) {
     ev.preventDefault();
     sel.clear();
@@ -953,6 +960,8 @@ document.addEventListener("keydown", (ev) => {
 });
 
 // ------------------------------------------------------------------ start
+
+listen<string>("notice", (ev) => alert(ev.payload));
 
 listen<EngineEvent>("engine", (ev) => {
   const e = ev.payload;

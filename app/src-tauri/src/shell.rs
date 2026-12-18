@@ -8,6 +8,8 @@ pub enum OwnCommand {
     OpenFolder,
     CopyName,
     CopyPath,
+    ExportCsv,
+    ExportText,
 }
 
 pub fn copy_text(text: &str) {
@@ -129,6 +131,8 @@ mod imp {
     const ID_FOLDER: u32 = 2;
     const ID_NAME: u32 = 3;
     const ID_PATH: u32 = 4;
+    const ID_CSV: u32 = 5;
+    const ID_TXT: u32 = 6;
     const SHELL_FIRST: u32 = 1000;
 
     /// Show the menu at the mouse position. Must run on the window's UI thread.
@@ -181,6 +185,9 @@ mod imp {
             add(0, "");
             add(ID_NAME, "名前をコピー");
             add(ID_PATH, "フルパスをクリップボードにコピー(&F)");
+            add(0, "");
+            add(ID_CSV, "選択項目を CSV で書き出し…");
+            add(ID_TXT, "選択項目をテキストで書き出し（フルパス）…");
             if cm.is_some() {
                 add(0, "");
             }
@@ -200,6 +207,8 @@ mod imp {
                 ID_FOLDER => own = Some(OwnCommand::OpenFolder),
                 ID_NAME => own = Some(OwnCommand::CopyName),
                 ID_PATH => own = Some(OwnCommand::CopyPath),
+                ID_CSV => own = Some(OwnCommand::ExportCsv),
+                ID_TXT => own = Some(OwnCommand::ExportText),
                 c if c >= SHELL_FIRST => {
                     if let Some(cm) = &cm {
                         let off = (c - SHELL_FIRST) as usize;
