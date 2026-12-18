@@ -110,6 +110,18 @@ const columns: Column[] = [
 ];
 for (const c of columns) if (savedWidths[c.key]) c.width = savedWidths[c.key];
 
+// Column order and visibility (header: right-click to show/hide, drag to move).
+const DEFAULT_ORDER = columns.map((c) => c.key);
+let colOrder: SortKey[] = JSON.parse(localStorage.getItem("colOrder") || "null") ?? DEFAULT_ORDER;
+colOrder = [...colOrder.filter((k) => DEFAULT_ORDER.includes(k)), ...DEFAULT_ORDER.filter((k) => !colOrder.includes(k))];
+const colHidden = new Set<SortKey>(JSON.parse(localStorage.getItem("colHidden") || "[]"));
+colHidden.delete("name"); // the name column always stays
+const shown = () => colOrder.filter((k) => !colHidden.has(k)).map((k) => columns.find((c) => c.key === k)!);
+const saveCols = () => {
+  localStorage.setItem("colOrder", JSON.stringify(colOrder));
+  localStorage.setItem("colHidden", JSON.stringify([...colHidden]));
+};
+
 // ------------------------------------------------------------------ state
 
 const ROW_H = 24;
@@ -251,13 +263,14 @@ function render() {
   const first = firstRow();
   const offset = count * ROW_H <= MAX_PX ? viewport.scrollTop - (viewport.scrollTop % ROW_H) : viewport.scrollTop;
   rowsEl.style.transform = `translateY(${offset}px)`;
-  const totalW = columns.reduce((a, c) => a + c.width, 0);
+  const cols = shown();
+  const totalW = cols.reduce((a, c) => a + c.width, 0);
   rowsEl.style.width = `${totalW}px`;
   let html = "";
   for (let i = first; i < Math.min(count, first + n); i++) {
     const r = cache.get(i);
     html += `<div class="row${sel.has(i) ? " sel" : ""}" data-i="${i}">`;
-    for (const c of columns) {
+    for (const c of cols) {
       html += `<div class="cell${c.num ? " num" : ""}" style="width:${c.width}px">${r ? c.render(r) : ""}</div>`;
     }
     html += "</div>";
@@ -275,7 +288,7 @@ new ResizeObserver(() => render()).observe(viewport);
 // ------------------------------------------------------------------ header: sort and resize
 
 function renderHead() {
-  head.innerHTML = columns
+  head.innerHTML = shown()
     .map(
       (c) =>
         `<div class="hcell${c.key === sort ? " sorted" : ""}${c.key === sort && desc ? " desc" : ""}${c.num ? " num" : ""}" data-k="${c.key}" style="width:${c.width}px">${c.title}<span class="grip" data-k="${c.key}"></span></div>`,
@@ -283,9 +296,14 @@ function renderHead() {
     .join("");
 }
 
+let suppressClick = false;
 head.addEventListener("click", (ev) => {
   const t = ev.target as HTMLElement;
   if (t.classList.contains("grip")) return;
+  if (suppressClick) {
+    suppressClick = false;
+    return;
+  }
   const k = (t.closest(".hcell") as HTMLElement | null)?.dataset.k as SortKey | undefined;
   if (!k) return;
   if (k === sort) desc = !desc;
@@ -296,6 +314,110 @@ head.addEventListener("click", (ev) => {
   renderHead();
   runSearch();
 });
+
+// Drag a header cell to move its column.
+head.addEventListener("mousedown", (ev) => {
+  const t = ev.target as HTMLElement;
+  if (t.classList.contains("grip") || ev.button !== 0) return;
+  const cell = t.closest(".hcell") as HTMLElement | null;
+  if (!cell) return;
+  const k = cell.dataset.k as SortKey;
+  const x0 = ev.clientX;
+  let ghost: HTMLElement | null = null;
+  let marker: HTMLElement | null = null;
+  let dropAt = -1;
+  const slots = () => [...head.querySelectorAll<HTMLElement>(".hcell")].map((c) => c.getBoundingClientRect());
+  const move = (e: MouseEvent) => {
+    if (!ghost) {
+      if (Math.abs(e.clientX - x0) < 6) return;
+      ghost = cell.cloneNode(true) as HTMLElement;
+      ghost.classList.add("hghost");
+      document.body.appendChild(ghost);
+      marker = document.createElement("div");
+      marker.className = "hmarker";
+      document.body.appendChild(marker);
+      cell.classList.add("hdragging");
+    }
+    const r = cell.getBoundingClientRect();
+    ghost.style.left = `${e.clientX - (x0 - r.left)}px`;
+    ghost.style.top = `${r.top}px`;
+    ghost.style.width = `${r.width}px`;
+    // Insert before the cell whose middle is right of the pointer.
+    const rects = slots();
+    dropAt = rects.findIndex((b) => e.clientX < b.left + b.width / 2);
+    if (dropAt < 0) dropAt = rects.length;
+    const edge = dropAt < rects.length ? rects[dropAt].left : rects[rects.length - 1].right;
+    marker!.style.left = `${edge - 1}px`;
+    marker!.style.top = `${r.top}px`;
+    marker!.style.height = `${r.height}px`;
+  };
+  const up = () => {
+    window.removeEventListener("mousemove", move);
+    window.removeEventListener("mouseup", up);
+    if (!ghost) return;
+    ghost.remove();
+    marker?.remove();
+    suppressClick = true;
+    const vis = shown().map((c) => c.key);
+    const from = vis.indexOf(k);
+    if (dropAt >= 0 && dropAt !== from && dropAt !== from + 1) {
+      const before = vis[dropAt]; // undefined = to the end
+      colOrder = colOrder.filter((x) => x !== k);
+      const at = before ? colOrder.indexOf(before) : colOrder.length;
+      colOrder.splice(at, 0, k);
+      saveCols();
+    }
+    renderHead();
+    render();
+  };
+  window.addEventListener("mousemove", move);
+  window.addEventListener("mouseup", up);
+});
+
+// Right-click on the header: choose the columns to show.
+const colMenu = document.createElement("div");
+colMenu.id = "colmenu";
+colMenu.hidden = true;
+document.body.appendChild(colMenu);
+function showColMenu(x: number, y: number) {
+  colMenu.innerHTML =
+    columns
+      .map((c) => `<div class="mi${c.key === "name" ? " disabled" : ""}" data-k="${c.key}"><span class="ck">${colHidden.has(c.key) ? "" : "✓"}</span>${c.title}</div>`)
+      .join("") + `<div class="msep"></div><div class="mi" data-reset="1"><span class="ck"></span>既定の列と順番に戻す</div>`;
+  colMenu.hidden = false;
+  const w = colMenu.offsetWidth;
+  const h = colMenu.offsetHeight;
+  colMenu.style.left = `${Math.min(x, window.innerWidth - w - 4)}px`;
+  colMenu.style.top = `${Math.min(y, window.innerHeight - h - 4)}px`;
+}
+head.addEventListener("contextmenu", (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  showColMenu(ev.clientX, ev.clientY);
+});
+colMenu.addEventListener("mousedown", (ev) => ev.stopPropagation());
+colMenu.addEventListener("click", (ev) => {
+  const it = (ev.target as HTMLElement).closest(".mi") as HTMLElement | null;
+  if (!it || it.classList.contains("disabled")) return;
+  if (it.dataset.reset) {
+    colOrder = [...DEFAULT_ORDER];
+    colHidden.clear();
+    colMenu.hidden = true;
+  } else {
+    const k = it.dataset.k as SortKey;
+    if (colHidden.has(k)) colHidden.delete(k);
+    else colHidden.add(k);
+    showColMenu(parseFloat(colMenu.style.left), parseFloat(colMenu.style.top)); // keep open to tick several
+  }
+  saveCols();
+  renderHead();
+  render();
+});
+window.addEventListener("mousedown", () => (colMenu.hidden = true));
+window.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape") colMenu.hidden = true;
+});
+window.addEventListener("blur", () => (colMenu.hidden = true));
 
 head.addEventListener("mousedown", (ev) => {
   const t = ev.target as HTMLElement;

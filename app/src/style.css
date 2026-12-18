@@ -88,3 +88,16 @@ code { font-family: Consolas, monospace; }
 .pv-more { color: var(--muted); padding: 4px 0; }
 mark { background: var(--mark); color: var(--mark-fg); border-radius: 2px; }
 .bk { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+
+/* header: column menu and drag */
+#colmenu { position: fixed; z-index: 50; min-width: 200px; background: var(--bg); color: var(--fg); border: 1px solid var(--line); box-shadow: 0 4px 14px rgba(0,0,0,.25); padding: 4px 0; user-select: none; }
+#colmenu[hidden] { display: none; }
+#colmenu .mi { padding: 4px 14px 4px 6px; cursor: default; white-space: nowrap; }
+#colmenu .mi:hover { background: var(--sel); }
+#colmenu .mi.disabled { color: var(--muted); }
+#colmenu .mi.disabled:hover { background: transparent; }
+#colmenu .ck { display: inline-block; width: 22px; text-align: center; }
+#colmenu .msep { height: 1px; background: var(--line); margin: 4px 0; }
+.hghost { position: fixed; z-index: 40; opacity: .8; background: var(--head); border: 1px solid var(--accent); pointer-events: none; }
+.hcell.hdragging { opacity: .4; }
+.hmarker { position: fixed; z-index: 41; width: 3px; background: var(--accent); pointer-events: none; }
