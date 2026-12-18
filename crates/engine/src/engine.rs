@@ -154,6 +154,8 @@ struct Inner {
     watch_failed: Mutex<HashMap<String, Instant>>,
     /// Segments patched in memory but not yet saved.
     dirty: Mutex<HashSet<String>>,
+    last_index_event: Mutex<Option<Instant>>,
+    index_event_pending: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -200,6 +202,8 @@ impl Engine {
             watchers: Mutex::new(HashMap::new()),
             watch_failed: Mutex::new(HashMap::new()),
             dirty: Mutex::new(HashSet::new()),
+            last_index_event: Mutex::new(None),
+            index_event_pending: std::sync::atomic::AtomicBool::new(false),
         });
         let engine = Engine { inner };
         engine.load_saved();
@@ -243,9 +247,34 @@ impl Engine {
         let list: Vec<Arc<Segment>> = order.iter().filter_map(|k| segs.get(k).cloned()).collect();
         drop(segs);
         let snap = Snapshot::new(list);
-        let total = snap.total();
         self.inner.snapshot.store(Arc::new(snap));
-        (self.inner.on_event)(Event::IndexChanged { total });
+        self.notify_index_changed();
+    }
+
+    /// Tell the windows to search again, at most once a second: with real-time
+    /// updates the index can change many times a second, and every window
+    /// re-running a 1.7M-entry search each time would starve them all.
+    fn notify_index_changed(&self) {
+        const GAP: Duration = Duration::from_millis(1000);
+        let mut last = self.inner.last_index_event.lock();
+        if last.is_none_or(|t| t.elapsed() >= GAP) {
+            *last = Some(Instant::now());
+            drop(last);
+            (self.inner.on_event)(Event::IndexChanged { total: self.inner.snapshot.load().total() });
+            return;
+        }
+        let wait = GAP.saturating_sub(last.map(|t| t.elapsed()).unwrap_or_default());
+        drop(last);
+        if self.inner.index_event_pending.swap(true, Ordering::SeqCst) {
+            return; // one delayed notification is already on its way
+        }
+        let e = self.clone();
+        let _ = std::thread::Builder::new().name("ffs-notify".into()).spawn(move || {
+            std::thread::sleep(wait);
+            e.inner.index_event_pending.store(false, Ordering::SeqCst);
+            *e.inner.last_index_event.lock() = Some(Instant::now());
+            (e.inner.on_event)(Event::IndexChanged { total: e.inner.snapshot.load().total() });
+        });
     }
 
     // ---------------------------------------------------------------- search

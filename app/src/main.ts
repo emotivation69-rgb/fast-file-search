@@ -141,6 +141,7 @@ let gen = 0; // search whose results are shown
 let count = 0;
 let keepScroll = false;
 const cache = new Map<number, Row>();
+let stale: Map<number, Row> | null = null; // previous results, shown until the new rows arrive
 const sel = new Set<number>();
 let anchor = -1;
 let cursor = -1;
@@ -181,27 +182,49 @@ filterSel.addEventListener("change", () => {
   q.focus();
 });
 
+let searching = false; // a search we asked for has not answered yet
+let refreshPending = false; // the index changed meanwhile
+
 async function runSearch(keep = false) {
+  if (keep && searching) {
+    // Index refresh while a search is still running: run once more afterwards
+    // instead of cancelling it (a busy index would otherwise never answer).
+    refreshPending = true;
+    return;
+  }
   keepScroll = keep;
+  searching = true;
   localStorage.setItem("sort", sort);
   localStorage.setItem("desc", desc ? "1" : "0");
   wantedGen = await invoke<number>("search", { text: q.value, filter: filterSel.value, options, sort, descending: desc });
 }
 
 function onSearchDone(e: { generation: number; count: number; total: number; elapsed_ms: number; incomplete: boolean }) {
-  if (e.generation < wantedGen) return; // an older search; a newer one is on its way
+  // Show any answer newer than what is on screen; a still newer one may follow.
+  if (e.generation <= gen) return;
+  if (e.generation >= wantedGen) {
+    searching = false;
+    if (refreshPending) {
+      refreshPending = false;
+      setTimeout(() => runSearch(true), 0);
+    }
+  }
   q.classList.toggle("invalid", e.incomplete);
   q.title = e.incomplete ? "書きかけの条件は無視して検索しています" : "";
   gen = e.generation;
   count = e.count;
+  // On a refresh keep painting the old rows until the new ones arrive (no blank flash).
+  stale = keepScroll ? new Map(cache) : null;
   cache.clear();
-  sel.clear();
-  anchor = cursor = -1;
-  if (!keepScroll) viewport.scrollTop = 0;
+  if (!keepScroll) {
+    sel.clear();
+    anchor = cursor = -1;
+    viewport.scrollTop = 0;
+    $("st-sel").textContent = "";
+  }
   $("st-hits").textContent = `${count.toLocaleString("ja-JP")} 件ヒット`;
   $("st-total").textContent = `インデックス ${e.total.toLocaleString("ja-JP")} 件`;
   $("st-time").textContent = `${e.elapsed_ms} ms`;
-  $("st-sel").textContent = "";
   layout();
 }
 
@@ -244,11 +267,16 @@ async function ensureRows(start: number, n: number) {
   fetching = true;
   const g = gen;
   const from = Math.max(0, start - 50);
-  const got = await invoke<Row[] | null>("rows", { generation: g, start: from, count: n + 100 });
-  fetching = false;
+  let got: Row[] | null = null;
+  try {
+    got = await invoke<Row[] | null>("rows", { generation: g, start: from, count: n + 100 });
+  } finally {
+    fetching = false; // never leave the list stuck waiting
+  }
   if (got && g === gen) {
     if (cache.size > 20000) cache.clear();
     got.forEach((r, k) => cache.set(from + k, r));
+    stale = null;
     render();
   }
   if (refetch) {
@@ -268,7 +296,7 @@ function render() {
   rowsEl.style.width = `${totalW}px`;
   let html = "";
   for (let i = first; i < Math.min(count, first + n); i++) {
-    const r = cache.get(i);
+    const r = cache.get(i) ?? stale?.get(i);
     html += `<div class="row${sel.has(i) ? " sel" : ""}" data-i="${i}">`;
     for (const c of cols) {
       html += `<div class="cell${c.num ? " num" : ""}" style="width:${c.width}px">${r ? c.render(r) : ""}</div>`;
