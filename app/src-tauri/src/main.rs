@@ -319,80 +319,56 @@ fn set_autostart(on: bool) -> Result<(), String> {
     autostart::set(on)
 }
 
-/// Sign-in start through Task Scheduler: an app that runs as administrator
-/// is skipped by the Run registry key, but a task with "highest privileges"
-/// starts it without a UAC prompt.
+/// Sign-in start through the user's Run key (no administrator rights needed).
+/// Version 0.2.0-0.2.2 used an elevated Task Scheduler task instead; it is
+/// removed and replaced by the Run key the first time this version starts.
 #[cfg(windows)]
 mod autostart {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
-    const TASK: &str = "FastFileSearch 常駐";
+    const RUN: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    const VALUE: &str = "FastFileSearch";
+    const OLD_TASK: &str = "FastFileSearch 常駐";
     const NO_WINDOW: u32 = 0x0800_0000;
 
-    fn schtasks(args: &[&str]) -> std::io::Result<std::process::Output> {
-        Command::new("schtasks.exe").args(args).creation_flags(NO_WINDOW).output()
+    fn run(exe: &str, args: &[&str]) -> bool {
+        Command::new(exe).args(args).creation_flags(NO_WINDOW).output().is_ok_and(|o| o.status.success())
     }
 
     pub fn enabled() -> bool {
-        schtasks(&["/Query", "/TN", TASK]).is_ok_and(|o| o.status.success())
-    }
-
-    fn xml_escape(s: &str) -> String {
-        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+        run("reg.exe", &["query", RUN, "/v", VALUE])
     }
 
     pub fn set(on: bool) -> Result<(), String> {
         if !on {
-            if !enabled() {
-                return Ok(());
+            if enabled() && !run("reg.exe", &["delete", RUN, "/v", VALUE, "/f"]) {
+                return Err("自動起動を解除できませんでした".into());
             }
-            let o = schtasks(&["/Delete", "/TN", TASK, "/F"]).map_err(|e| e.to_string())?;
-            return if o.status.success() { Ok(()) } else { Err(format!("自動起動を解除できませんでした（schtasks {}）", o.status)) };
+            return Ok(());
         }
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let user = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default());
-        // XML rather than /SC ONLOGON: that default stops the task after 3 days
-        // and on battery power.
-        let xml = format!(
-            r#"<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>FastFileSearch をサインイン時にタスクトレイへ常駐させます</Description></RegistrationInfo>
-  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId><Delay>PT10S</Delay></LogonTrigger></Triggers>
-  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <AllowHardTerminate>true</AllowHardTerminate>
-    <StartWhenAvailable>false</StartWhenAvailable>
-    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
-    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
-    <AllowStartOnDemand>true</AllowStartOnDemand>
-    <Enabled>true</Enabled>
-    <Hidden>false</Hidden>
-    <RunOnlyIfIdle>false</RunOnlyIfIdle>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Priority>7</Priority>
-  </Settings>
-  <Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>--tray</Arguments></Exec></Actions>
-</Task>
-"#,
-            user = xml_escape(&user),
-            exe = xml_escape(&exe.to_string_lossy()),
-        );
-        let path = std::env::temp_dir().join("FastFileSearch-autostart.xml");
-        let mut bytes = vec![0xFF, 0xFE];
-        bytes.extend(xml.encode_utf16().flat_map(|u| u.to_le_bytes()));
-        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-        let o = schtasks(&["/Create", "/TN", TASK, "/XML", &path.to_string_lossy(), "/F"]).map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_file(&path);
-        if o.status.success() { Ok(()) } else { Err(format!("自動起動を登録できませんでした（schtasks {}）。管理者として実行しているか確認してください。", o.status)) }
+        let cmd = format!("\"{}\" --tray", exe.display());
+        if run("reg.exe", &["add", RUN, "/v", VALUE, "/t", "REG_SZ", "/d", &cmd, "/f"]) {
+            Ok(())
+        } else {
+            Err("自動起動を登録できませんでした".into())
+        }
+    }
+
+    /// Replace the old elevated task by the Run key (once).
+    pub fn migrate() {
+        if run("schtasks.exe", &["/Query", "/TN", OLD_TASK]) {
+            let removed = run("schtasks.exe", &["/Delete", "/TN", OLD_TASK, "/F"]);
+            tracing::info!("old elevated sign-in task removed: {removed}");
+            let _ = set(true);
+        }
     }
 }
 
 #[cfg(not(windows))]
 mod autostart {
+    pub fn migrate() {}
     pub fn enabled() -> bool {
         false
     }
@@ -528,6 +504,7 @@ fn main() {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_title(&format!("FastFileSearch {}", env!("CARGO_PKG_VERSION")));
             }
+            std::thread::spawn(autostart::migrate);
             // The first window is created hidden; show it unless started at sign-in.
             if !std::env::args().any(|a| a == "--tray") {
                 if let Some(w) = app.get_webview_window("main") {

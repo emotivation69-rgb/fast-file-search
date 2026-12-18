@@ -17,12 +17,16 @@ use arc_swap::ArcSwap;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+/// How many recent search results each window keeps, so an action on the
+/// list it shows still works while a real-time refresh has just replaced it.
+const KEEP_RESULTS: usize = 4;
+
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -139,7 +143,7 @@ struct Inner {
     segments: Mutex<HashMap<String, Arc<Segment>>>,
     snapshot: ArcSwap<Snapshot>,
     /// Latest results per search window.
-    results: Mutex<HashMap<u32, Arc<ResultSet>>>,
+    results: Mutex<HashMap<u32, VecDeque<Arc<ResultSet>>>>,
     generation: AtomicU64,
     current_query: Mutex<HashMap<u32, CancelToken>>,
     query_tx: Sender<QueryReq>,
@@ -443,7 +447,16 @@ impl Engine {
                 }
                 let count = hits.len();
                 let total = snap.total();
-                self.inner.results.lock().insert(req.session, Arc::new(ResultSet { generation: req.generation, snapshot: snap, hits }));
+                {
+                    let mut all = self.inner.results.lock();
+                    let list = all.entry(req.session).or_default();
+                    list.push_back(Arc::new(ResultSet { generation: req.generation, snapshot: snap, hits }));
+                    // Keep a few older result sets: a window may act on what it
+                    // shows while a newer (real-time) refresh has just finished.
+                    while list.len() > KEEP_RESULTS {
+                        list.pop_front();
+                    }
+                }
                 (self.inner.on_event)(Event::SearchDone {
                     session: req.session,
                     generation: req.generation,
@@ -457,7 +470,7 @@ impl Engine {
     }
 
     fn result(&self, session: u32, generation: u64) -> Option<Arc<ResultSet>> {
-        self.inner.results.lock().get(&session).filter(|r| r.generation == generation).cloned()
+        self.inner.results.lock().get(&session)?.iter().rev().find(|r| r.generation == generation).cloned()
     }
 
     /// Rows `start..start+count` of search `generation`. `None` when that
@@ -466,7 +479,7 @@ impl Engine {
     /// generation: the window adopts it if it is newer than what it shows, so
     /// a missed or late event can never leave the list empty.
     pub fn latest_rows(&self, session: u32, start: usize, count: usize) -> Option<(u64, usize, Vec<Row>)> {
-        let generation = self.inner.results.lock().get(&session)?.generation;
+        let generation = self.inner.results.lock().get(&session)?.back()?.generation;
         let r = self.result(session, generation)?;
         let rows = self.rows(session, generation, start, count)?;
         Some((generation, r.hits.len(), rows))
@@ -1230,6 +1243,16 @@ mod export_tests {
         assert_eq!(csv.lines().count(), 3);
         let txt = e.export(0, g, Some(&[1]), false).unwrap();
         assert_eq!(txt.lines().count(), 1);
+        // A newer search must not invalidate the list the window still shows.
+        let g2 = e.search(0, "b", "", query::Options::default(), SortKey::Name, false);
+        for _ in 0..200 {
+            if e.result(0, g2).is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(e.latest_rows(0, 0, 10).unwrap().0, g2);
+        assert_eq!(e.all_paths(0, g).map(|p| p.len()), Some(2));
         assert!(txt.trim_end().ends_with("見積,A.txt"), "{txt}");
     }
 }

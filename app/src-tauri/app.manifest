@@ -11,11 +11,12 @@
       />
     </dependentAssembly>
   </dependency>
-  <!-- Run as administrator: folders that deny normal users can be indexed. -->
+  <!-- Normal rights: as administrator, copy/paste and drag and drop with
+       Explorer (which runs with normal rights) stop working. -->
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
-        <requestedExecutionLevel level="requireAdministrator" uiAccess="false" />
+        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
       </requestedPrivileges>
     </security>
   </trustInfo>
