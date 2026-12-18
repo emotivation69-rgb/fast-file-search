@@ -414,7 +414,7 @@ fn open_log(app: State<App>) {
 }
 
 #[tauri::command]
-fn new_window(handle: AppHandle) {
+async fn new_window(handle: AppHandle) {
     open_search_window(&handle);
 }
 
@@ -428,8 +428,11 @@ fn open_search_window(handle: &AppHandle) {
     }
     let n = NEXT_WINDOW.fetch_add(1, Ordering::SeqCst);
     let h = handle.clone();
-    // Window creation must happen on the main thread.
-    let _ = handle.run_on_main_thread(move || {
+    // Build from a worker thread: Tauri hands the work to the event loop and
+    // waits. Building on the UI thread itself (a sync command, an event
+    // handler, run_on_main_thread from the UI thread) hangs WebView2 on
+    // Windows and leaves a blank, frozen window.
+    let _ = std::thread::spawn(move || {
         if let Ok(w) = WebviewWindowBuilder::new(&h, label_of(n), WebviewUrl::App("index.html".into()))
             .title(format!("FastFileSearch {}", env!("CARGO_PKG_VERSION")))
             .inner_size(1200.0, 760.0)

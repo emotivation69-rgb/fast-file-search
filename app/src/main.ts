@@ -912,7 +912,6 @@ hk.addEventListener("keydown", (ev) => {
   if (!mods.length && !/^F\d+$/.test(key)) return; // a bare letter would steal normal typing
   hk.value = [...mods, key].join("+");
 });
-$("btn-new").addEventListener("click", () => invoke("new_window"));
 
 // ------------------------------------------------------------------ theme
 
