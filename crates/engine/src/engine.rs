@@ -462,6 +462,16 @@ impl Engine {
 
     /// Rows `start..start+count` of search `generation`. `None` when that
     /// search has been superseded (the UI should wait for the next result).
+    /// Rows of the newest finished search of window `session`, whatever its
+    /// generation: the window adopts it if it is newer than what it shows, so
+    /// a missed or late event can never leave the list empty.
+    pub fn latest_rows(&self, session: u32, start: usize, count: usize) -> Option<(u64, usize, Vec<Row>)> {
+        let generation = self.inner.results.lock().get(&session)?.generation;
+        let r = self.result(session, generation)?;
+        let rows = self.rows(session, generation, start, count)?;
+        Some((generation, r.hits.len(), rows))
+    }
+
     pub fn rows(&self, session: u32, generation: u64, start: usize, count: usize) -> Option<Vec<Row>> {
         let r = self.result(session, generation)?;
         let end = (start + count).min(r.hits.len());

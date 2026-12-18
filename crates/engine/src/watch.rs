@@ -404,3 +404,107 @@ mod tests {
         assert_eq!(changed_dir("/r", "x/y/a.txt"), join("/r", "x/y"));
 }
 }
+
+#[cfg(test)]
+mod stress {
+    use super::*;
+    use crate::cancel::CancelToken;
+    use crate::fsys;
+    use crate::scan::{self, ScanOptions, ScanOutcome, ScanProgress};
+    use std::sync::Arc;
+
+    fn full_scan(root: &str) -> Segment {
+        let opts = ScanOptions { root: root.into(), include_subfolders: true, threads: 2, timeout: None, probe_timeout: None, exclusions: CompiledExclusions::default() };
+        match scan::scan(&opts, &CancelToken::new(), Arc::new(ScanProgress::default()), &|_| {}) {
+            ScanOutcome::Complete { segment, .. } => segment,
+            o => panic!("{o:?}"),
+        }
+    }
+
+    fn check(s: &Segment) {
+        for i in 1..s.len() {
+            assert!((s.parent[i] as usize) < i, "parent after child at {i}");
+            assert!(s.is_dir(s.parent[i] as usize));
+            let _ = (s.full_path(i), s.folder_path(i), s.ext(i));
+        }
+        for i in 0..s.len() {
+            let n = (1..s.len()).filter(|&j| s.parent[j] as usize == i).count() as u32;
+            assert_eq!(s.child_count[i], n);
+        }
+    }
+
+    fn paths(s: &Segment) -> Vec<String> {
+        let mut v: Vec<String> = (1..s.len()).map(|i| s.full_path(i)).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn random_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        let mut seg = full_scan(&root);
+        let mut x: u64 = 12345;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for round in 0..300 {
+            let mut changed = Vec::new();
+            for _ in 0..1 + rnd(4) {
+                let all: Vec<std::path::PathBuf> = walk(dir.path());
+                let dirs: Vec<&std::path::PathBuf> = all.iter().filter(|p| p.is_dir()).collect();
+                let base = if dirs.is_empty() || rnd(3) == 0 { dir.path().to_path_buf() } else { dirs[rnd(dirs.len() as u64) as usize].clone() };
+                match rnd(6) {
+                    0 | 1 => {
+                        let p = base.join(format!("f{}_{round}.txt", rnd(5)));
+                        std::fs::write(&p, vec![b'x'; rnd(100) as usize]).unwrap();
+                        changed.push(base.clone());
+                    }
+                    2 => {
+                        let p = base.join(format!("d{}_{round}", rnd(5)));
+                        std::fs::create_dir_all(p.join("in")).unwrap();
+                        std::fs::write(p.join("in").join("C225w.txt"), "y").unwrap();
+                        changed.push(base.clone());
+                        if rnd(2) == 0 {
+                            changed.push(p.join("in")); // inner change also reported
+                        }
+                    }
+                    3 if !all.is_empty() => {
+                        let p = &all[rnd(all.len() as u64) as usize];
+                        if p.is_dir() { std::fs::remove_dir_all(p).ok(); } else { std::fs::remove_file(p).ok(); }
+                        changed.push(p.parent().unwrap().to_path_buf());
+                    }
+                    4 if !all.is_empty() => {
+                        let p = &all[rnd(all.len() as u64) as usize];
+                        let to = p.with_file_name(format!("ren{round}"));
+                        if std::fs::rename(p, &to).is_ok() {
+                            changed.push(p.parent().unwrap().to_path_buf());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let dirs: Vec<String> = changed.iter().map(|p| p.to_string_lossy().to_string()).collect();
+            if let Some(n) = patch(&seg, &dirs, &CompiledExclusions::default(), &|d| fsys::list_dir(d), &|d| Some(full_scan(d))) {
+                seg = n;
+            }
+            check(&seg);
+            assert_eq!(paths(&seg), paths(&full_scan(&root)), "round {round}");
+        }
+    }
+
+    fn walk(p: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(p).unwrap().flatten() {
+            let q = e.path();
+            if q.is_dir() {
+                out.extend(walk(&q));
+            }
+            out.push(q);
+        }
+        out
+    }
+}

@@ -194,6 +194,7 @@ async function runSearch(keep = false) {
   }
   keepScroll = keep;
   searching = true;
+  searchingSince = Date.now();
   localStorage.setItem("sort", sort);
   localStorage.setItem("desc", desc ? "1" : "0");
   wantedGen = await invoke<number>("search", { text: q.value, filter: filterSel.value, options, sort, descending: desc });
@@ -214,7 +215,7 @@ function onSearchDone(e: { generation: number; count: number; total: number; ela
   gen = e.generation;
   count = e.count;
   // On a refresh keep painting the old rows until the new ones arrive (no blank flash).
-  stale = keepScroll ? new Map(cache) : null;
+  stale = keepScroll ? (cache.size ? new Map(cache) : stale) : null;
   cache.clear();
   if (!keepScroll) {
     sel.clear();
@@ -267,17 +268,34 @@ async function ensureRows(start: number, n: number) {
   fetching = true;
   const g = gen;
   const from = Math.max(0, start - 50);
-  let got: Row[] | null = null;
+  let got: { generation: number; count: number; rows: Row[] } | null = null;
   try {
-    got = await invoke<Row[] | null>("rows", { generation: g, start: from, count: n + 100 });
+    got = await invoke<{ generation: number; count: number; rows: Row[] } | null>("rows", { start: from, count: n + 100 });
+  } catch {
+    got = null;
   } finally {
     fetching = false; // never leave the list stuck waiting
   }
-  if (got && g === gen) {
+  if (got && got.generation > gen) {
+    // A newer search finished than the one on screen (its event may still be
+    // on the way, or lost): show it right away.
+    gen = got.generation;
+    if (got.count !== count) {
+      count = got.count;
+      spacer.style.height = `${scale()}px`;
+      $("st-hits").textContent = `${count.toLocaleString("ja-JP")} 件ヒット`;
+    }
+    stale = null;
+    cache.clear();
+  }
+  if (got && got.generation === gen) {
     if (cache.size > 20000) cache.clear();
-    got.forEach((r, k) => cache.set(from + k, r));
+    got.rows.forEach((r, k) => cache.set(from + k, r));
     stale = null;
     render();
+  } else if (g === gen) {
+    refetch = true; // nothing usable yet: try again shortly
+    await new Promise((r) => setTimeout(r, 150));
   }
   if (refetch) {
     refetch = false;
@@ -306,6 +324,25 @@ function render() {
   rowsEl.innerHTML = html;
   ensureRows(first, n);
 }
+
+// Safety net: rows on screen without data, or a search that never answered.
+let searchingSince = 0;
+setInterval(() => {
+  if (searching && searchingSince && Date.now() - searchingSince > 5000) {
+    searching = false;
+    runSearch(true);
+  }
+  if (!fetching && !$("tab-name").hidden) {
+    const first = firstRow();
+    const n = Math.ceil(viewport.clientHeight / ROW_H) + 1;
+    for (let i = first; i < Math.min(count, first + n); i++) {
+      if (!cache.has(i)) {
+        render();
+        break;
+      }
+    }
+  }
+}, 1000);
 
 viewport.addEventListener("scroll", () => {
   head.scrollLeft = viewport.scrollLeft;
@@ -813,6 +850,15 @@ $("btn-save").addEventListener("click", async () => {
   }
 });
 $("btn-log").addEventListener("click", () => invoke("open_log"));
+
+invoke<[string, string, number]>("app_version")
+  .then(([v, commit, secs]) => {
+    const d = secs ? new Date(secs * 1000) : null;
+    const p = (n: number) => String(n).padStart(2, "0");
+    const when = d ? `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}` : "";
+    $("ver").textContent = `バージョン ${v}${commit ? `（${commit}` : ""}${when ? `、${when} ビルド` : ""}${commit ? "）" : ""}`;
+  })
+  .catch(() => {});
 
 $("btn-backup").addEventListener("click", async () => {
   const msg = $("bk-msg");

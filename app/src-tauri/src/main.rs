@@ -42,9 +42,18 @@ fn search(window: Window, app: State<App>, text: String, filter: String, options
     app.engine.search(session_of(&window), &text, &filter, options, sort, descending)
 }
 
+#[derive(serde::Serialize)]
+struct RowsReply {
+    /// The search these rows belong to (may be newer than the one asked about).
+    generation: u64,
+    count: usize,
+    rows: Vec<Row>,
+}
+
+/// Rows of this window's newest finished search.
 #[tauri::command]
-fn rows(window: Window, app: State<App>, generation: u64, start: usize, count: usize) -> Option<Vec<Row>> {
-    app.engine.rows(session_of(&window), generation, start, count.min(2000))
+fn rows(window: Window, app: State<App>, start: usize, count: usize) -> Option<RowsReply> {
+    app.engine.latest_rows(session_of(&window), start, count.min(2000)).map(|(generation, count, rows)| RowsReply { generation, count, rows })
 }
 
 #[tauri::command]
@@ -310,6 +319,12 @@ mod autostart {
     }
 }
 
+/// "0.2.0", the commit and the build time (Unix seconds) for the About line.
+#[tauri::command]
+fn app_version() -> (String, String, u64) {
+    (env!("CARGO_PKG_VERSION").to_string(), env!("FFS_COMMIT").to_string(), env!("FFS_BUILD_SECS").parse().unwrap_or(0))
+}
+
 #[tauri::command]
 fn open_log(app: State<App>) {
     let p = app.engine.log_path().to_string_lossy().into_owned();
@@ -334,7 +349,7 @@ fn open_search_window(handle: &AppHandle) {
     // Window creation must happen on the main thread.
     let _ = handle.run_on_main_thread(move || {
         if let Ok(w) = WebviewWindowBuilder::new(&h, label_of(n), WebviewUrl::App("index.html".into()))
-            .title("FastFileSearch")
+            .title(format!("FastFileSearch {}", env!("CARGO_PKG_VERSION")))
             .inner_size(1200.0, 760.0)
             .min_inner_size(640.0, 360.0)
             .build()
@@ -425,6 +440,9 @@ fn main() {
                     }
                 })
                 .build(app)?;
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.set_title(&format!("FastFileSearch {}", env!("CARGO_PKG_VERSION")));
+            }
             // The first window is created hidden; show it unless started at sign-in.
             if !std::env::args().any(|a| a == "--tray") {
                 if let Some(w) = app.get_webview_window("main") {
@@ -456,7 +474,8 @@ fn main() {
             backup_settings,
             restore_settings,
             get_autostart,
-            set_autostart
+            set_autostart,
+            app_version
         ])
         .build(tauri::generate_context!())
         .expect("error while building FastFileSearch");
