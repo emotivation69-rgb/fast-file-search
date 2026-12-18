@@ -88,6 +88,42 @@ enum Add {
 /// Apply changes in `dirs` to `old`. Each folder is listed again (not
 /// recursively); new subfolders are scanned whole through `scan_dir`.
 /// Returns `None` when nothing differs.
+/// `old` without the entries that `excl` leaves out (and everything under
+/// them), or `None` when nothing is excluded. Applied whenever exclusions
+/// change, so they take effect at once, without waiting for a rescan.
+pub fn prune(old: &Segment, excl: &CompiledExclusions) -> Option<Segment> {
+    let n = old.len();
+    let mut removed = vec![false; n];
+    let mut any = false;
+    for i in 1..n {
+        let p = old.parent[i];
+        if p != NO_PARENT && removed[p as usize] {
+            removed[i] = true;
+            continue;
+        }
+        let e = RawEntry { name: old.name(i).to_string(), size: old.size[i], modified: old.modified[i], created: old.created[i], attrs: old.attrs[i] };
+        let full = if old.is_dir(i) { old.full_path(i) } else { String::new() };
+        if excl.excluded(&e, &full) {
+            removed[i] = true;
+            any = true;
+        }
+    }
+    if !any {
+        return None;
+    }
+    let mut seg = Segment { root: old.root.clone(), scanned_at: old.scanned_at, ..Default::default() };
+    let mut new_id = vec![NO_PARENT; n];
+    for i in 0..n {
+        if removed[i] {
+            continue;
+        }
+        let p = old.parent[i];
+        let np = if p == NO_PARENT { NO_PARENT } else { new_id[p as usize] };
+        new_id[i] = seg.push_from(old, i, np, None);
+    }
+    Some(seg)
+}
+
 pub fn patch(old: &Segment, dirs: &[String], excl: &CompiledExclusions, list: &dyn Fn(&str) -> std::io::Result<Vec<RawEntry>>, scan_dir: &dyn Fn(&str) -> Option<Segment>) -> Option<Segment> {
     let ch = Children::new(old);
     let mut targets: Vec<usize> = dirs.iter().filter(|d| !excl.root_excluded(d)).filter_map(|d| resolve(old, &ch, d)).collect();

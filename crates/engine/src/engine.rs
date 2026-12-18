@@ -167,6 +167,16 @@ pub struct Engine {
     inner: Arc<Inner>,
 }
 
+/// Whether `new` may include something `old` left out (so a rescan is needed).
+fn loosened(old: &crate::config::Exclusions, new: &crate::config::Exclusions) -> bool {
+    let f = |v: &[String]| v.iter().map(|x| scan::norm(&crate::config::expand_env(x))).filter(|x| !x.is_empty()).collect::<HashSet<_>>();
+    let p = |v: &[String]| v.iter().map(|x| crate::segment::fold(x.trim())).filter(|x| !x.is_empty()).collect::<HashSet<_>>();
+    (old.exclude_hidden && !new.exclude_hidden)
+        || (old.exclude_system && !new.exclude_system)
+        || !f(&old.folders).is_subset(&f(&new.folders))
+        || !p(&old.patterns).is_subset(&p(&new.patterns))
+}
+
 fn key(path: &str) -> String {
     path.trim_end_matches(['\\', '/']).to_lowercase()
 }
@@ -243,6 +253,39 @@ impl Engine {
             }
         }
         self.rebuild_snapshot();
+        self.prune_all();
+    }
+
+    /// Drop from target `k`'s index whatever the current exclusions leave
+    /// out. Returns whether anything was removed.
+    fn prune_target(&self, k: &str) -> bool {
+        let excl = CompiledExclusions::new(&self.inner.settings.read().exclusions);
+        let Some(cur) = self.inner.segments.lock().get(k).cloned() else { return false };
+        let Some(new) = watch::prune(&cur, &excl) else { return false };
+        {
+            let mut segs = self.inner.segments.lock();
+            // Replaced meanwhile (scan or real-time patch): leave it to that.
+            if !segs.get(k).is_some_and(|c| Arc::ptr_eq(c, &cur)) {
+                return false;
+            }
+            segs.insert(k.to_string(), Arc::new(new));
+        }
+        self.inner.dirty.lock().insert(k.to_string());
+        true
+    }
+
+    /// Apply the exclusions to every loaded index right away, so an excluded
+    /// folder disappears from results without waiting for a rescan.
+    fn prune_all(&self) {
+        let keys: Vec<String> = self.inner.segments.lock().keys().cloned().collect();
+        let mut any = false;
+        for k in keys {
+            any |= self.prune_target(&k);
+        }
+        if any {
+            self.rebuild_snapshot();
+            self.notify_index_changed();
+        }
     }
 
     fn rebuild_snapshot(&self) {
@@ -670,6 +713,9 @@ impl Engine {
                 let had_old = self.inner.segments.lock().contains_key(&k);
                 if degraded && had_old {
                     self.log(&format!("scan degraded {root}: keeping previous index"));
+                    if self.prune_target(&k) {
+                        self.rebuild_snapshot();
+                    }
                     Some(TargetState::Degraded)
                 } else {
                     let n = segment.len();
@@ -681,6 +727,8 @@ impl Engine {
                     let still_wanted = self.inner.settings.read().targets.iter().any(|x| x.enabled && key(&x.path) == k);
                     if still_wanted {
                         self.inner.segments.lock().insert(k.clone(), seg);
+                        // Exclusions may have changed while it was scanning.
+                        self.prune_target(&k);
                         self.rebuild_snapshot();
                     }
                     self.log(&format!("scan done {root}: {} entries, {skipped} skipped", n - 1));
@@ -1047,9 +1095,15 @@ impl Engine {
             }
         }
         self.rebuild_snapshot();
-        let exclusions_changed = old.exclusions != s.exclusions;
+        // New exclusions take effect at once on what is indexed; a rescan is
+        // only needed when something that was excluded may now be included.
+        let loosened = loosened(&old.exclusions, &s.exclusions);
+        if old.exclusions != s.exclusions {
+            let me = self.clone();
+            std::thread::spawn(move || me.prune_all());
+        }
         for t in s.targets.iter().filter(|t| t.enabled) {
-            if exclusions_changed || !self.inner.segments.lock().contains_key(&key(&t.path)) {
+            if loosened || !self.inner.segments.lock().contains_key(&key(&t.path)) {
                 self.start_scan(t.clone());
             }
         }
@@ -1253,6 +1307,28 @@ mod export_tests {
         }
         assert_eq!(e.latest_rows(0, 0, 10).unwrap().0, g2);
         assert_eq!(e.all_paths(0, g).map(|p| p.len()), Some(2));
+
+        // Adding an excluded folder drops it from results at once.
+        std::fs::create_dir(files.path().join("Backup")).unwrap();
+        std::fs::write(files.path().join("Backup").join("b2.txt"), "z").unwrap();
+        e.rescan(None);
+        for _ in 0..300 {
+            if e.status().total == 4 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(e.status().total, 4);
+        let mut s = e.settings();
+        s.exclusions.folders.push(files.path().join("BACKUP").to_string_lossy().into());
+        e.set_settings(s).unwrap();
+        for _ in 0..300 {
+            if e.status().total == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(e.status().total, 2);
         assert!(txt.trim_end().ends_with("見積,A.txt"), "{txt}");
     }
 }

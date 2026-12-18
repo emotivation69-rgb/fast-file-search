@@ -960,10 +960,18 @@ document.addEventListener("keydown", (ev) => {
 
 // ------------------------------------------------------------------ start
 
-listen<string>("notice", (ev) => alert(ev.payload));
+// This window's search session ("main" is 0, "w3" is 3), as the backend numbers it.
+const myLabel = getCurrentWindow().label;
+const mySession = myLabel === "main" ? 0 : Number(myLabel.replace(/^w/, "")) || 0;
+
+// A notice is sent to one window: listen on this window only.
+getCurrentWindow().listen<string>("notice", (ev) => alert(ev.payload));
 
 listen<EngineEvent>("engine", (ev) => {
   const e = ev.payload;
+  // Every window hears every event: a result of another window's search
+  // (generations are shared) must never replace this window's list.
+  if ((e.type === "search_done" || e.type === "content_progress") && e.session !== mySession) return;
   if (e.type === "search_done") onSearchDone(e);
   else if (e.type === "index_changed") runSearch(true);
   else if (e.type === "status") onStatus(e);
