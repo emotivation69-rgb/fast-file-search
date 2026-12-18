@@ -217,6 +217,99 @@ async fn pick_file(_window: Window, _save: bool) -> Option<std::path::PathBuf> {
     None
 }
 
+/// Whether the app starts (in the notification area) when the user signs in.
+#[tauri::command]
+fn get_autostart() -> bool {
+    autostart::enabled()
+}
+
+#[tauri::command]
+fn set_autostart(on: bool) -> Result<(), String> {
+    autostart::set(on)
+}
+
+/// Sign-in start through Task Scheduler: an app that runs as administrator
+/// is skipped by the Run registry key, but a task with "highest privileges"
+/// starts it without a UAC prompt.
+#[cfg(windows)]
+mod autostart {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const TASK: &str = "FastFileSearch 常駐";
+    const NO_WINDOW: u32 = 0x0800_0000;
+
+    fn schtasks(args: &[&str]) -> std::io::Result<std::process::Output> {
+        Command::new("schtasks.exe").args(args).creation_flags(NO_WINDOW).output()
+    }
+
+    pub fn enabled() -> bool {
+        schtasks(&["/Query", "/TN", TASK]).is_ok_and(|o| o.status.success())
+    }
+
+    fn xml_escape(s: &str) -> String {
+        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    }
+
+    pub fn set(on: bool) -> Result<(), String> {
+        if !on {
+            if !enabled() {
+                return Ok(());
+            }
+            let o = schtasks(&["/Delete", "/TN", TASK, "/F"]).map_err(|e| e.to_string())?;
+            return if o.status.success() { Ok(()) } else { Err(format!("自動起動を解除できませんでした（schtasks {}）", o.status)) };
+        }
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let user = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default());
+        // XML rather than /SC ONLOGON: that default stops the task after 3 days
+        // and on battery power.
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>FastFileSearch をサインイン時にタスクトレイへ常駐させます</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId><Delay>PT10S</Delay></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>--tray</Arguments></Exec></Actions>
+</Task>
+"#,
+            user = xml_escape(&user),
+            exe = xml_escape(&exe.to_string_lossy()),
+        );
+        let path = std::env::temp_dir().join("FastFileSearch-autostart.xml");
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(xml.encode_utf16().flat_map(|u| u.to_le_bytes()));
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        let o = schtasks(&["/Create", "/TN", TASK, "/XML", &path.to_string_lossy(), "/F"]).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(&path);
+        if o.status.success() { Ok(()) } else { Err(format!("自動起動を登録できませんでした（schtasks {}）。管理者として実行しているか確認してください。", o.status)) }
+    }
+}
+
+#[cfg(not(windows))]
+mod autostart {
+    pub fn enabled() -> bool {
+        false
+    }
+    pub fn set(_on: bool) -> Result<(), String> {
+        Err("Windows 専用です".into())
+    }
+}
+
 #[tauri::command]
 fn open_log(app: State<App>) {
     let p = app.engine.log_path().to_string_lossy().into_owned();
@@ -229,6 +322,13 @@ fn new_window(handle: AppHandle) {
 }
 
 fn open_search_window(handle: &AppHandle) {
+    // Started at sign-in with --tray, the first window is created hidden: use it first.
+    if let Some(w) = handle.webview_windows().into_values().find(|w| !w.is_visible().unwrap_or(true)) {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+        return;
+    }
     let n = NEXT_WINDOW.fetch_add(1, Ordering::SeqCst);
     let h = handle.clone();
     // Window creation must happen on the main thread.
@@ -325,6 +425,13 @@ fn main() {
                     }
                 })
                 .build(app)?;
+            // The first window is created hidden; show it unless started at sign-in.
+            if !std::env::args().any(|a| a == "--tray") {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -347,7 +454,9 @@ fn main() {
             content_cancel,
             content_rows,
             backup_settings,
-            restore_settings
+            restore_settings,
+            get_autostart,
+            set_autostart
         ])
         .build(tauri::generate_context!())
         .expect("error while building FastFileSearch");

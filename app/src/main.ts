@@ -528,6 +528,7 @@ $("btn-rescan").addEventListener("click", () => invoke("rescan", { path: null })
 
 const dlg = $<HTMLDialogElement>("dlg-targets");
 let draft: Settings | null = null;
+let autostartWas = false;
 
 const scheduleOptions: [string, Schedule][] = [
   ["毎日 3:00", { kind: "daily", hour: 3, minute: 0 }],
@@ -605,6 +606,8 @@ async function openSettings(section?: string) {
   $<HTMLInputElement>("ct-threads").value = String(draft.content.threads);
   $<HTMLInputElement>("ct-max").value = String(draft.content.max_file_mb);
   $<HTMLSelectElement>("ap-theme").value = draft.appearance.theme;
+  autostartWas = await invoke<boolean>("get_autostart").catch(() => false);
+  $<HTMLInputElement>("as-auto").checked = autostartWas;
   renderTargets();
   dlg.showModal();
   if (section) {
@@ -645,6 +648,11 @@ $("btn-save").addEventListener("click", async () => {
   draft.content.max_file_mb = num("ct-max", 1, 4096, 100);
   draft.appearance.theme = $<HTMLSelectElement>("ap-theme").value as Theme;
   try {
+    const auto = $<HTMLInputElement>("as-auto").checked;
+    if (auto !== autostartWas) {
+      await invoke("set_autostart", { on: auto });
+      autostartWas = auto;
+    }
     await invoke("set_settings", { settings: draft });
     fillFilters(draft.filters);
     setContentFolders(draft.content.folders);

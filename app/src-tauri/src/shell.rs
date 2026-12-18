@@ -20,14 +20,14 @@ pub fn copy_text(text: &str) {
 mod imp {
     use super::OwnCommand;
     use std::cell::RefCell;
-    use windows::core::{Interface, PCSTR, PCWSTR};
+    use windows::core::{Interface, PCSTR, PCWSTR, PSTR};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
         DefSubclassProc, ILFindLastID, IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, RemoveWindowSubclass, SHBindToParent,
         SHParseDisplayName, SetWindowSubclass, ShellExecuteW, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO,
-        CMINVOKECOMMANDINFOEX,
+        CMINVOKECOMMANDINFOEX, GCS_VERBW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, DestroyMenu, GET_MENU_DEFAULT_ITEM_FLAGS, GetCursorPos, GetMenuDefaultItem, InsertMenuW, SetForegroundWindow, TrackPopupMenuEx, MF_BYPOSITION, MF_SEPARATOR,
@@ -46,9 +46,45 @@ mod imp {
 
     pub fn open(path: &str) {
         com_init();
+        // We run as administrator; a file opened directly would start its
+        // program (Excel, an editor...) as administrator too. Ask the desktop
+        // (Explorer, running with normal rights) to open it instead.
+        if unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() } && unelevated::open(path).is_ok() {
+            return;
+        }
         let (verb, file) = (wide("open"), wide(path));
         unsafe {
             ShellExecuteW(None, PCWSTR(verb.as_ptr()), PCWSTR(file.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        }
+    }
+
+    /// "Open" through Explorer's own process (Raymond Chen's technique): the
+    /// desktop folder view hands out IShellDispatch2, whose ShellExecute runs
+    /// in Explorer with the user's normal rights.
+    mod unelevated {
+        use windows::core::{Interface, BSTR};
+        use windows::Win32::System::Com::{CoCreateInstance, IDispatch, IServiceProvider, CLSCTX_LOCAL_SERVER};
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Shell::{
+            IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellView, IShellWindows, ShellWindows, SID_STopLevelBrowser, SVGIO_BACKGROUND,
+            SWC_DESKTOP, SWFO_NEEDDISPATCH,
+        };
+
+        pub fn open(path: &str) -> windows::core::Result<()> {
+            unsafe {
+                let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+                let loc = VARIANT::from(0i32); // CSIDL_DESKTOP
+                let empty = VARIANT::default();
+                let mut hwnd = 0i32;
+                let disp: IDispatch = windows.FindWindowSW(&loc, &empty, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)?;
+                let sp: IServiceProvider = disp.cast()?;
+                let browser: IShellBrowser = sp.QueryService(&SID_STopLevelBrowser)?;
+                let view: IShellView = browser.QueryActiveShellView()?;
+                let bg: IDispatch = view.GetItemObject(SVGIO_BACKGROUND)?;
+                let folder_view: IShellFolderViewDual = bg.cast()?;
+                let app: IShellDispatch2 = folder_view.Application()?.cast()?;
+                app.ShellExecute(&BSTR::from(path), &VARIANT::from(""), &VARIANT::from(""), &VARIANT::from("open"), &VARIANT::from(1i32))
+            }
         }
     }
 
@@ -167,6 +203,18 @@ mod imp {
                 c if c >= SHELL_FIRST => {
                     if let Some(cm) = &cm {
                         let off = (c - SHELL_FIRST) as usize;
+                        // The shell's own 開く would start the program as administrator.
+                        let mut verb = [0u16; 64];
+                        let is_open = cm.GetCommandString(off, GCS_VERBW, None, PSTR(verb.as_mut_ptr().cast()), verb.len() as u32).is_ok()
+                            && String::from_utf16_lossy(&verb[..verb.iter().position(|&c| c == 0).unwrap_or(0)]).eq_ignore_ascii_case("open");
+                        if is_open && windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() {
+                            own = Some(OwnCommand::Open);
+                            let _ = DestroyMenu(menu);
+                            for p in pidls {
+                                CoTaskMemFree(Some(p as *const core::ffi::c_void));
+                            }
+                            return own;
+                        }
                         let info = CMINVOKECOMMANDINFOEX {
                             cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
                             fMask: CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE,
