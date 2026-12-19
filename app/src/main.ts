@@ -48,7 +48,7 @@ interface TypeFilter {
 
 interface Settings {
   filters: TypeFilter[];
-  hotkeys: { new_window: string };
+  hotkeys: { new_window: string; defaults_rev?: number };
   targets: { path: string; enabled: boolean; include_subfolders: boolean; schedule: Schedule; watch: boolean }[];
   exclusions: { exclude_hidden: boolean; exclude_system: boolean; folders: string[]; patterns: string[] };
   performance: {

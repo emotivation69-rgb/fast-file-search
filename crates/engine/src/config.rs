@@ -135,13 +135,29 @@ pub fn default_filters() -> Vec<TypeFilter> {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Hotkeys {
-    /// Global shortcut that opens a new search window, e.g. `Ctrl+Alt+F`. Empty = none.
+    /// Global shortcut that opens a new search window, e.g. `Ctrl+Shift+F`. Empty = none.
     pub new_window: String,
+    /// Which default `new_window` was last migrated to (0: the old Ctrl+Alt+F).
+    #[serde(default)]
+    pub defaults_rev: u32,
 }
 
 impl Default for Hotkeys {
     fn default() -> Self {
-        Hotkeys { new_window: "Ctrl+Alt+F".into() }
+        Hotkeys { new_window: "Ctrl+Shift+F".into(), defaults_rev: 1 }
+    }
+}
+
+impl Hotkeys {
+    /// Settings saved before the default changed still hold the old default:
+    /// move them to the new one, once (a later deliberate choice is kept).
+    fn migrate(&mut self) {
+        if self.defaults_rev < 1 {
+            if self.new_window.eq_ignore_ascii_case("Ctrl+Alt+F") {
+                self.new_window = "Ctrl+Shift+F".into();
+            }
+            self.defaults_rev = 1;
+        }
     }
 }
 
@@ -220,10 +236,14 @@ impl Default for Settings {
 impl Settings {
     pub fn load(path: &Path) -> Settings {
         match std::fs::read_to_string(path) {
-            Ok(t) => serde_json::from_str(&t).unwrap_or_else(|e| {
-                tracing::warn!("settings unreadable ({e}), using defaults");
-                Settings::default()
-            }),
+            Ok(t) => {
+                let mut s: Settings = serde_json::from_str(&t).unwrap_or_else(|e| {
+                    tracing::warn!("settings unreadable ({e}), using defaults");
+                    Settings::default()
+                });
+                s.hotkeys.migrate();
+                s
+            }
             Err(_) => Settings::default(),
         }
     }
@@ -293,5 +313,23 @@ mod tests {
         let s = Settings::default();
         let j = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<Settings>(&j).unwrap(), s);
+    }
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+
+    #[test]
+    fn old_default_hotkey_moves_to_new_default_once() {
+        let mut h = Hotkeys { new_window: "Ctrl+Alt+F".into(), defaults_rev: 0 };
+        h.migrate();
+        assert_eq!(h.new_window, "Ctrl+Shift+F");
+        let mut custom = Hotkeys { new_window: "Ctrl+Alt+G".into(), defaults_rev: 0 };
+        custom.migrate();
+        assert_eq!(custom.new_window, "Ctrl+Alt+G");
+        let mut chosen = Hotkeys { new_window: "Ctrl+Alt+F".into(), defaults_rev: 1 };
+        chosen.migrate();
+        assert_eq!(chosen.new_window, "Ctrl+Alt+F");
     }
 }
