@@ -322,6 +322,7 @@ function render() {
     html += "</div>";
   }
   rowsEl.innerHTML = html;
+  placeRename();
   ensureRows(first, n);
 }
 
@@ -616,6 +617,89 @@ function showContextMenu() {
   invoke("context_menu", { generation: gen, indices: selectedIndices() });
 }
 
+// ------------------------------------------------------------------ rename (F2)
+
+let renaming: { i: number; gen: number; old: string; input: HTMLInputElement; done: boolean } | null = null;
+
+function nameCell(i: number): HTMLElement | null {
+  const row = rowsEl.querySelector<HTMLElement>(`.row[data-i="${i}"]`);
+  const k = shown().findIndex((c) => c.key === "name");
+  return row && k >= 0 ? ((row.children[k] as HTMLElement) ?? null) : null;
+}
+
+/** Keep the name editor over its row (the list is redrawn on every scroll). */
+function placeRename() {
+  if (!renaming) return;
+  const inp = renaming.input;
+  const cell = nameCell(renaming.i);
+  const v = viewport.getBoundingClientRect();
+  if (!cell) {
+    inp.style.visibility = "hidden";
+    return;
+  }
+  const r = cell.getBoundingClientRect();
+  const ico = cell.querySelector(".ico")?.getBoundingClientRect();
+  const left = Math.max(v.left, ico ? ico.right + 2 : r.left + 4);
+  inp.style.visibility = r.bottom <= v.top || r.top >= v.bottom ? "hidden" : "visible";
+  inp.style.left = `${left}px`;
+  inp.style.top = `${r.top}px`;
+  inp.style.height = `${r.height}px`;
+  inp.style.width = `${Math.max(160, Math.min(r.right, v.right) - left)}px`;
+}
+
+function startRename() {
+  if (renaming || cursor < 0 || $("tab-name").hidden) return;
+  const row = cache.get(cursor);
+  if (!row) return;
+  const input = document.createElement("input");
+  input.className = "rename";
+  input.value = row.name;
+  input.spellcheck = false;
+  document.body.appendChild(input);
+  renaming = { i: cursor, gen, old: row.name, input, done: false };
+  placeRename();
+  input.focus();
+  // Like Explorer: select the name without its extension.
+  const dot = row.is_dir ? -1 : row.name.lastIndexOf(".");
+  input.setSelectionRange(0, dot > 0 ? dot : row.name.length);
+  input.addEventListener("keydown", (ev) => {
+    ev.stopPropagation();
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      finishRename(true);
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      finishRename(false);
+    }
+  });
+  input.addEventListener("blur", () => finishRename(true));
+}
+
+async function finishRename(commit: boolean) {
+  const st = renaming;
+  if (!st || st.done) return;
+  st.done = true;
+  renaming = null;
+  const name = st.input.value;
+  const hadFocus = document.activeElement === st.input;
+  st.input.remove();
+  if (hadFocus) viewport.focus();
+  if (!commit || name === st.old || !name.trim()) return;
+  try {
+    await invoke<string>("rename_item", { generation: st.gen, index: st.i, newName: name });
+    // Show the new name now; the index refresh that follows re-sorts the list.
+    const r = cache.get(st.i);
+    if (r && gen === st.gen && r.name === st.old) {
+      r.name = name.trim().replace(/[ .]+$/, "");
+      render();
+    }
+  } catch (e) {
+    alert(String(e));
+  }
+}
+
+getCurrentWindow().listen("rename", () => startRename());
+
 rowsEl.addEventListener("contextmenu", (ev) => {
   ev.preventDefault();
   const r = (ev.target as HTMLElement).closest(".row") as HTMLElement | null;
@@ -647,6 +731,9 @@ viewport.addEventListener("keydown", (ev) => {
     ev.preventDefault();
     if (ev.ctrlKey && cursor >= 0) invoke("reveal_item", { generation: gen, index: cursor });
     else openSelected();
+  } else if (ev.key === "F2") {
+    ev.preventDefault();
+    startRename();
   } else if (ev.key === "ContextMenu" || (ev.key === "F10" && ev.shiftKey)) {
     ev.preventDefault();
     showContextMenu();

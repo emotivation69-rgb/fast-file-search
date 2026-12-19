@@ -910,6 +910,26 @@ impl Engine {
     }
 
     /// Save pending real-time changes now (call before the app exits).
+    /// Re-read folders this app just changed itself (a rename), so the index
+    /// follows at once even where real-time updates are off.
+    pub fn refresh_dirs(&self, dirs: &[String]) {
+        let targets: Vec<Target> = self.inner.settings.read().targets.iter().filter(|t| t.enabled).cloned().collect();
+        for t in targets {
+            let root = scan::norm(&t.path);
+            let mine: Vec<String> = dirs
+                .iter()
+                .filter(|d| {
+                    let d = scan::norm(d);
+                    d == root || d.starts_with(&format!("{root}{}", crate::segment::SEP))
+                })
+                .cloned()
+                .collect();
+            if !mine.is_empty() && !self.inner.running.lock().contains_key(&key(&t.path)) {
+                self.apply_changes(&t, &mine, &CancelToken::new());
+            }
+        }
+    }
+
     pub fn flush(&self) {
         self.save_dirty();
     }

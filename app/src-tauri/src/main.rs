@@ -194,6 +194,9 @@ fn context_menu(window: Window, app: State<App>, generation: u64, indices: Vec<u
                 Some(shell::OwnCommand::CopyPath) => {
                     std::thread::spawn(move || shell::copy_text(&all().join("\r\n")));
                 }
+                Some(shell::OwnCommand::Rename) => {
+                    let _ = export_window.emit_to(export_window.label(), "rename", ());
+                }
                 Some(cmd @ (shell::OwnCommand::ExportCsv | shell::OwnCommand::ExportText)) => {
                     let csv = cmd == shell::OwnCommand::ExportCsv;
                     let w = export_window.clone();
@@ -208,6 +211,44 @@ fn context_menu(window: Window, app: State<App>, generation: u64, indices: Vec<u
             }
         })
         .map_err(|e| e.to_string())
+}
+
+/// Rename row `index` of the window's list to `new_name` (same folder).
+/// Returns the new full path.
+#[tauri::command]
+async fn rename_item(window: Window, app: State<'_, App>, generation: u64, index: usize, new_name: String, source: Option<String>) -> Result<String, String> {
+    let p = paths(&window, &app, generation, &[index], &source)?;
+    let old = p.into_iter().next().ok_or_else(|| "項目が見つかりません".to_string())?;
+    let name = new_name.trim_end_matches([' ', '.']).trim_start();
+    if name.is_empty() {
+        return Err("名前を入力してください".into());
+    }
+    if name.chars().any(|c| "\\/:*?\"<>|".contains(c) || (c as u32) < 32) {
+        return Err("名前に次の文字は使えません: \\ / : * ? \" < > |".into());
+    }
+    let old_path = std::path::Path::new(&old);
+    let dir = old_path.parent().ok_or_else(|| "フォルダが分かりません".to_string())?.to_path_buf();
+    let new_path = dir.join(name);
+    if new_path == old_path {
+        return Ok(old);
+    }
+    let engine = app.engine.clone();
+    let (from, to) = (old_path.to_path_buf(), new_path.clone());
+    // Off the async runtime: a rename on a slow share may take a while.
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        // Only the case changes (a.txt -> A.txt): the same file on Windows.
+        let same_file = from.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase();
+        if !same_file && std::fs::symlink_metadata(&to).is_ok() {
+            return Err(format!("同じ名前の項目がすでにあります: {}", to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+        }
+        std::fs::rename(&from, &to).map_err(|e| format!("名前を変更できませんでした: {e}"))?;
+        let d = dir.to_string_lossy().into_owned();
+        engine.refresh_dirs(&[d]);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(new_path.to_string_lossy().into_owned())
 }
 
 /// Start dragging the selected items out of the list (to Explorer, desktop, mail...).
@@ -516,6 +557,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             search,
+            rename_item,
             rows,
             selection_size,
             status,

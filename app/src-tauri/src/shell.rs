@@ -10,6 +10,8 @@ pub enum OwnCommand {
     CopyPath,
     ExportCsv,
     ExportText,
+    /// Start editing the name in the list (the shell's own rename only works in Explorer).
+    Rename,
 }
 
 pub fn copy_text(text: &str) {
@@ -28,7 +30,7 @@ mod imp {
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
         DefSubclassProc, ILFindLastID, IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, RemoveWindowSubclass, SHBindToParent,
-        SHParseDisplayName, SetWindowSubclass, ShellExecuteW, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO,
+        SHParseDisplayName, SetWindowSubclass, ShellExecuteW, CMF_CANRENAME, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO,
         CMINVOKECOMMANDINFOEX, GCS_VERBW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -133,6 +135,7 @@ mod imp {
     const ID_PATH: u32 = 4;
     const ID_CSV: u32 = 5;
     const ID_TXT: u32 = 6;
+    const ID_RENAME: u32 = 7;
     const SHELL_FIRST: u32 = 1000;
 
     /// Show the menu at the mouse position. Must run on the window's UI thread.
@@ -161,7 +164,7 @@ mod imp {
                 if let Ok(folder) = SHBindToParent::<IShellFolder>(first, None) {
                     let children: Vec<*const ITEMIDLIST> = pidls.iter().map(|&p| ILFindLastID(p) as *const ITEMIDLIST).collect();
                     if let Ok(c) = folder.GetUIObjectOf::<IContextMenu>(hwnd, &children, None) {
-                        if c.QueryContextMenu(menu, 0, SHELL_FIRST, 0x7FFF, CMF_NORMAL).is_ok() {
+                        if c.QueryContextMenu(menu, 0, SHELL_FIRST, 0x7FFF, if paths.len() == 1 { CMF_NORMAL | CMF_CANRENAME } else { CMF_NORMAL }).is_ok() {
                             cm = Some(c);
                         }
                     }
@@ -185,6 +188,9 @@ mod imp {
             add(0, "");
             add(ID_NAME, "名前をコピー");
             add(ID_PATH, "フルパスをクリップボードにコピー(&F)");
+            if cm.is_none() && paths.len() == 1 {
+                add(ID_RENAME, "名前の変更(&M)");
+            }
             add(0, "");
             add(ID_CSV, "選択項目を CSV で書き出し…");
             add(ID_TXT, "選択項目をテキストで書き出し（フルパス）…");
@@ -209,15 +215,22 @@ mod imp {
                 ID_PATH => own = Some(OwnCommand::CopyPath),
                 ID_CSV => own = Some(OwnCommand::ExportCsv),
                 ID_TXT => own = Some(OwnCommand::ExportText),
+                ID_RENAME => own = Some(OwnCommand::Rename),
                 c if c >= SHELL_FIRST => {
                     if let Some(cm) = &cm {
                         let off = (c - SHELL_FIRST) as usize;
                         // The shell's own 開く would start the program as administrator.
                         let mut verb = [0u16; 64];
-                        let is_open = cm.GetCommandString(off, GCS_VERBW, None, PSTR(verb.as_mut_ptr().cast()), verb.len() as u32).is_ok()
-                            && String::from_utf16_lossy(&verb[..verb.iter().position(|&c| c == 0).unwrap_or(0)]).eq_ignore_ascii_case("open");
-                        if is_open && windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() {
-                            own = Some(OwnCommand::Open);
+                        let verb = if cm.GetCommandString(off, GCS_VERBW, None, PSTR(verb.as_mut_ptr().cast()), verb.len() as u32).is_ok() {
+                            String::from_utf16_lossy(&verb[..verb.iter().position(|&c| c == 0).unwrap_or(0)])
+                        } else {
+                            String::new()
+                        };
+                        let is_open = verb.eq_ignore_ascii_case("open") && windows::Win32::UI::Shell::IsUserAnAdmin().as_bool();
+                        // The shell's 名前の変更 does nothing outside Explorer: edit in our list instead.
+                        let is_rename = verb.eq_ignore_ascii_case("rename");
+                        if is_open || is_rename {
+                            own = Some(if is_rename { OwnCommand::Rename } else { OwnCommand::Open });
                             let _ = DestroyMenu(menu);
                             for p in pidls {
                                 CoTaskMemFree(Some(p as *const core::ffi::c_void));

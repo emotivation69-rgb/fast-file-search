@@ -101,3 +101,6 @@ mark { background: var(--mark); color: var(--mark-fg); border-radius: 2px; }
 .hghost { position: fixed; z-index: 40; opacity: .8; background: var(--head); border: 1px solid var(--accent); pointer-events: none; }
 .hcell.hdragging { opacity: .4; }
 .hmarker { position: fixed; z-index: 41; width: 3px; background: var(--accent); pointer-events: none; }
+
+/* F2 name editor, floating over the row (the list is redrawn while it is open). */
+.rename { position: fixed; z-index: 50; box-sizing: border-box; margin: 0; padding: 0 3px; font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--accent); outline: none; }
