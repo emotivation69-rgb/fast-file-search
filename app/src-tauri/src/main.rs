@@ -106,8 +106,41 @@ fn paths(window: &Window, app: &App, generation: u64, indices: &[usize], source:
 }
 
 #[tauri::command]
-fn content_search(window: Window, app: State<App>, files: String, text: String, case: bool, regex: bool) -> u64 {
-    app.engine.content_search(session_of(&window), &files, &text, case, regex)
+#[allow(clippy::too_many_arguments)]
+fn content_search(window: Window, app: State<App>, files: String, text: String, case: bool, regex: bool, folder: Option<String>, subfolders: Option<bool>, phrase: Option<bool>) -> u64 {
+    app.engine.content_search_in(session_of(&window), folder.as_deref(), subfolders.unwrap_or(true), &files, &text, case, regex, phrase.unwrap_or(false))
+}
+
+/// Replace in the files of the content list: `indices`, or every row.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn content_replace(window: Window, app: State<'_, App>, generation: u64, indices: Option<Vec<usize>>, find: String, with: String, case: bool, regex: bool) -> Result<ffs_engine::replace::Report, String> {
+    let engine = app.engine.clone();
+    let session = session_of(&window);
+    tauri::async_runtime::spawn_blocking(move || engine.content_replace(session, generation, indices.as_deref(), &find, &with, case, regex)).await.map_err(|e| e.to_string())?
+}
+
+/// Folder picker for the content tab. `None` = cancelled.
+#[tauri::command]
+async fn pick_folder(window: Window, start: Option<String>) -> Option<String> {
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut d = rfd::FileDialog::new().set_parent(&window).set_title("検索するフォルダを選択");
+            if let Some(s) = start.filter(|s| std::path::Path::new(s).is_dir()) {
+                d = d.set_directory(s);
+            }
+            d.pick_folder().map(|p| p.to_string_lossy().into_owned())
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, start);
+        None
+    }
 }
 
 #[tauri::command]
@@ -161,6 +194,7 @@ fn context_menu(window: Window, app: State<App>, generation: u64, indices: Vec<u
     }
     let engine = app.engine.clone();
     let session = session_of(&window);
+    let is_content = source.as_deref() == Some("content");
     let (export_window, export_engine, export_session, export_indices, export_source) = (window.clone(), engine.clone(), session, indices.clone(), source.clone());
     let all = move || -> Vec<String> {
         let r = if indices == [ALL] && source.as_deref() != Some("content") {
@@ -178,7 +212,7 @@ fn context_menu(window: Window, app: State<App>, generation: u64, indices: Vec<u
     let hwnd = 0isize;
     window
         .run_on_main_thread(move || {
-            let pick = shell::context_menu(hwnd, &p);
+            let pick = shell::context_menu(hwnd, &p, is_content);
             match pick {
                 Some(shell::OwnCommand::Open) => {
                     let p = p.clone();
@@ -193,6 +227,9 @@ fn context_menu(window: Window, app: State<App>, generation: u64, indices: Vec<u
                 }
                 Some(shell::OwnCommand::CopyPath) => {
                     std::thread::spawn(move || shell::copy_text(&all().join("\r\n")));
+                }
+                Some(shell::OwnCommand::ReplaceSelected) => {
+                    let _ = export_window.emit_to(export_window.label(), "replace-selected", ());
                 }
                 Some(shell::OwnCommand::Rename) => {
                     let _ = export_window.emit_to(export_window.label(), "rename", ());
@@ -587,6 +624,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             search,
             rename_item,
+            content_replace,
+            pick_folder,
             rows,
             selection_size,
             status,

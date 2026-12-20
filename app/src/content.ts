@@ -2,6 +2,7 @@
 // the engine reads files; the lower pane previews the matching lines.
 
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 export interface ContentProgress {
   type: "content_progress";
@@ -41,7 +42,11 @@ const fmtDate = (ms: number) => {
 const MAX_ROWS = 100_000; // rows kept in the list; the engine keeps them all
 
 const files = $<HTMLInputElement>("c-files");
-const text = $<HTMLInputElement>("c-text");
+const text = $<HTMLTextAreaElement>("c-text");
+const repl = $<HTMLTextAreaElement>("c-repl");
+const sub = $<HTMLInputElement>("c-sub");
+const multi = $<HTMLInputElement>("c-multi");
+const tool = document.querySelector(".ctool") as HTMLElement;
 const list = $("c-rows");
 const listWrap = $("c-list");
 const preview = $("c-preview");
@@ -53,10 +58,15 @@ let hits: Hit[] = [];
 let fetching = false;
 let pendingTotal = 0;
 let running = false;
+/** The list shows the folder's files (no text was given). */
+let listing = false;
 const sel = new Set<number>();
 let anchor = -1;
 let cursor = -1;
 let highlight: RegExp | null = null;
+/** Folder chosen with 参照 (instead of the settings' folders); "" = none. */
+let picked = "";
+let settingsFolders: string[] = [];
 
 // ------------------------------------------------------------------ search
 
@@ -64,6 +74,7 @@ function makeHighlight(): RegExp | null {
   const flags = opts.case ? "g" : "gi";
   try {
     if (opts.regex) return text.value.trim() ? new RegExp(text.value.trim(), flags) : null;
+    if (multi.checked) return text.value ? new RegExp(text.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), flags) : null;
     const words: string[] = [];
     const re = /(-|!)?"([^"]*)"?|(-|!)?(\S+)/g;
     let m: RegExpExecArray | null;
@@ -79,13 +90,9 @@ function makeHighlight(): RegExp | null {
 }
 
 async function start() {
-  if (!text.value.trim()) {
-    text.focus();
-    setStatus("探す文字列を入力してください");
-    return;
-  }
   localStorage.setItem("c-files", files.value);
   localStorage.setItem("c-text", text.value);
+  localStorage.setItem("c-repl", repl.value);
   highlight = makeHighlight();
   hits = [];
   pendingTotal = 0;
@@ -95,8 +102,17 @@ async function start() {
   preview.innerHTML = "";
   running = true;
   updateButtons();
-  setStatus("検索を開始しています…");
-  wantedGen = await invoke<number>("content_search", { files: files.value, text: text.value, case: opts.case, regex: opts.regex });
+  listing = !text.value.trim();
+  setStatus(listing ? "フォルダ内のファイルを一覧にしています…" : "検索を開始しています…");
+  wantedGen = await invoke<number>("content_search", {
+    files: files.value,
+    text: text.value,
+    case: opts.case,
+    regex: opts.regex,
+    folder: picked || null,
+    subfolders: sub.checked,
+    phrase: multi.checked,
+  });
 }
 
 function stop() {
@@ -128,7 +144,7 @@ export function onContentProgress(e: ContentProgress) {
   if (e.done) {
     running = false;
     updateButtons();
-    setStatus(`${n(e.hits)} 件ヒット ・ ${n(e.files_done)} ファイルを検索 ・ ${secs} 秒${err}`);
+    setStatus(listing ? `${n(e.hits)} ファイル ・ ${secs} 秒${err}` : `${n(e.hits)} 件ヒット ・ ${n(e.files_done)} ファイルを検索 ・ ${secs} 秒${err}`);
   } else {
     setStatus(`検索中 ${what} ・ ${n(e.hits)} 件ヒット ・ ${secs} 秒${err}`, e.current);
   }
@@ -157,7 +173,7 @@ function appendRows(from: number) {
     const h = hits[i];
     html += `<div class="row" data-i="${i}">
       <div class="cell" style="width:260px"><span class="ico">📄</span>${esc(h.name)}</div>
-      <div class="cell num" style="width:60px">${n(h.count)}</div>
+      <div class="cell num" style="width:60px">${h.count ? n(h.count) : ""}</div>
       <div class="cell" style="width:420px">${esc(h.folder)}</div>
       <div class="cell num" style="width:100px">${n(Math.ceil(h.size / 1024))} KB</div>
       <div class="cell" style="width:130px">${fmtDate(h.modified_ms)}</div>
@@ -210,6 +226,10 @@ function showPreview(i: number) {
   const h = hits[i];
   if (!h) {
     preview.innerHTML = "";
+    return;
+  }
+  if (listing) {
+    preview.innerHTML = `<div class="pv-path">${esc(h.path)}</div>`;
     return;
   }
   const more = h.count > h.lines.length ? `<div class="pv-more">ほか ${n(h.count - h.lines.length)} 行</div>` : "";
@@ -315,27 +335,141 @@ for (const [id, k] of [
   });
 }
 
-for (const el of [files, text]) {
+for (const el of [files, text, repl]) {
   el.addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter") {
+    const e = ev as KeyboardEvent;
+    // Multi-line: Enter is a line break, Ctrl+Enter searches.
+    if (e.key === "Enter" && (!multi.checked || e.ctrlKey || el === files)) {
       ev.preventDefault();
-      start();
-    } else if (ev.key === "Escape" && running) {
+      if (el !== repl) start();
+    } else if (e.key === "Escape" && running) {
       stop();
-    } else if (ev.key === "ArrowDown" && hits.length) {
+    } else if (e.key === "ArrowDown" && hits.length && !multi.checked) {
       ev.preventDefault();
       listWrap.focus();
     }
   });
 }
+// One line unless 複数行: pasted line breaks become spaces.
+for (const el of [text, repl]) {
+  el.addEventListener("input", () => {
+    if (!multi.checked && /[\r\n]/.test(el.value)) el.value = el.value.replace(/\r?\n/g, " ");
+  });
+}
 $("c-go").addEventListener("click", start);
 $("c-stop").addEventListener("click", stop);
 
-/** Show the folders this tab searches (from settings). */
+/** Show the folders this tab searches: the one chosen with 参照, else the settings' folders. */
 export function setContentFolders(folders: string[]) {
-  $("c-folders").textContent = folders.length ? folders.join("　/　") : "（未設定）";
-  $("c-folders").title = folders.join("\n");
+  settingsFolders = folders;
+  showFolders();
 }
+
+function showFolders() {
+  const shown = picked ? [picked] : settingsFolders;
+  $("c-folders").textContent = shown.length ? shown.join("　/　") : "（未設定）";
+  $("c-folders").title = shown.join("\n");
+  $("c-folder-clear").hidden = !picked;
+}
+
+$("c-browse").addEventListener("click", async () => {
+  const f = await invoke<string | null>("pick_folder", { start: picked || null });
+  if (!f) return;
+  picked = f;
+  localStorage.setItem("c-folder", picked);
+  showFolders();
+  start();
+});
+$("c-folder-clear").addEventListener("click", () => {
+  picked = "";
+  localStorage.removeItem("c-folder");
+  showFolders();
+  if (running) stop();
+});
+sub.addEventListener("change", () => {
+  localStorage.setItem("c-sub", sub.checked ? "1" : "0");
+  if (picked || hits.length) start();
+});
+multi.addEventListener("change", () => {
+  localStorage.setItem("c-multi", multi.checked ? "1" : "0");
+  applyMulti();
+  text.focus();
+});
+
+function applyMulti() {
+  tool.classList.toggle("multi", multi.checked);
+  for (const el of [text, repl]) {
+    el.rows = multi.checked ? 4 : 1;
+    if (!multi.checked) {
+      el.value = el.value.replace(/\r?\n/g, " ");
+      el.style.height = "";
+    }
+  }
+}
+
+// ------------------------------------------------------------------ replace
+
+const dlg = $<HTMLDialogElement>("dlg-replace");
+
+function confirmReplace(what: string): Promise<boolean> {
+  $("rp-what").textContent = what;
+  $("rp-find").textContent = text.value;
+  $("rp-with").textContent = repl.value || "（空欄: 見つかった文字列を削除）";
+  dlg.returnValue = "";
+  dlg.showModal();
+  (dlg.querySelector("button[value=cancel]") as HTMLButtonElement).focus();
+  return new Promise((resolve) => dlg.addEventListener("close", () => resolve(dlg.returnValue === "ok"), { once: true }));
+}
+
+async function replace(indices: number[] | null) {
+  if (running) {
+    setStatus("検索が終わってから置換してください");
+    return;
+  }
+  if (!text.value || (!multi.checked && !text.value.trim())) {
+    text.focus();
+    setStatus("探す文字列を入力してください");
+    return;
+  }
+  const total = indices ? indices.length : hits.length;
+  if (!total) {
+    setStatus("一覧にファイルがありません。先に検索するか、参照でフォルダを選んでください");
+    return;
+  }
+  const how = opts.regex ? "正規表現として" : "そのまま（スペースも含めて1つの文字列として）";
+  const ok = await confirmReplace(`${indices ? "選択した" : "一覧の"} ${n(total)} 件のファイルで、探す文字列を${how}探して置換します。`);
+  if (!ok) return;
+  setStatus(`置換しています… ${n(total)} ファイル`);
+  try {
+    const r = await invoke<{ files_changed: number; replacements: number; unchanged: number; unsupported: string[]; failed: [string, string][] }>("content_replace", {
+      generation: gen,
+      indices,
+      find: text.value,
+      with: repl.value,
+      case: opts.case,
+      regex: opts.regex,
+    });
+    let msg = `${n(r.files_changed)} ファイルで ${n(r.replacements)} か所を置換しました`;
+    if (r.unchanged) msg += ` ・ 該当なし ${n(r.unchanged)} ファイル`;
+    if (r.unsupported.length) msg += ` ・ 対象外の形式 ${n(r.unsupported.length)} ファイル`;
+    if (r.failed.length) msg += ` ・ 失敗 ${n(r.failed.length)} ファイル`;
+    if (r.failed.length || r.unsupported.length) {
+      const lines = [
+        ...r.failed.slice(0, 15).map(([p, e]) => `失敗: ${p}\n　${e}`),
+        ...r.unsupported.slice(0, 10).map((p) => `対象外（PDF・旧形式など）: ${p}`),
+      ];
+      alert(`${msg}\n\n${lines.join("\n")}${r.failed.length + r.unsupported.length > 25 ? "\n…（詳しくはスキャンログ）" : ""}`);
+    }
+    setStatus(msg);
+  } catch (e) {
+    setStatus(`置換できませんでした: ${e}`);
+  }
+}
+
+$("c-replace-all").addEventListener("click", () => replace(null));
+getCurrentWindow().listen("replace-selected", () => {
+  if (!$("tab-content").hidden && sel.size) replace(selected());
+});
 
 // Splitter between the list and the preview.
 $("c-split").addEventListener("mousedown", (ev) => {
@@ -357,6 +491,12 @@ $("c-split").addEventListener("mousedown", (ev) => {
 export function initContent() {
   files.value = localStorage.getItem("c-files") ?? "";
   text.value = localStorage.getItem("c-text") ?? "";
+  repl.value = localStorage.getItem("c-repl") ?? "";
+  picked = localStorage.getItem("c-folder") ?? "";
+  sub.checked = localStorage.getItem("c-sub") === "1";
+  multi.checked = localStorage.getItem("c-multi") === "1";
+  applyMulti();
+  showFolders();
   Object.assign(opts, JSON.parse(localStorage.getItem("c-opts") || "{}"));
   $("c-case").classList.toggle("on", opts.case);
   $("c-regex").classList.toggle("on", opts.regex);

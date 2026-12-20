@@ -12,6 +12,8 @@ pub enum OwnCommand {
     ExportText,
     /// Start editing the name in the list (the shell's own rename only works in Explorer).
     Rename,
+    /// Content tab: replace the search text in the selected files.
+    ReplaceSelected,
 }
 
 pub fn copy_text(text: &str) {
@@ -136,11 +138,12 @@ mod imp {
     const ID_CSV: u32 = 5;
     const ID_TXT: u32 = 6;
     const ID_RENAME: u32 = 7;
+    const ID_REPLACE: u32 = 8;
     const SHELL_FIRST: u32 = 1000;
 
     /// Show the menu at the mouse position. Must run on the window's UI thread.
     /// Shell commands run here; our own commands are returned to the caller.
-    pub fn context_menu(hwnd_raw: isize, paths: &[String]) -> Option<OwnCommand> {
+    pub fn context_menu(hwnd_raw: isize, paths: &[String], content: bool) -> Option<OwnCommand> {
         let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
         com_init();
         unsafe {
@@ -192,6 +195,10 @@ mod imp {
                 add(ID_RENAME, "名前の変更(&M)");
             }
             add(0, "");
+            if content {
+                add(ID_REPLACE, "選択行を置換…");
+                add(0, "");
+            }
             add(ID_CSV, "選択項目を CSV で書き出し…");
             add(ID_TXT, "選択項目をテキストで書き出し（フルパス）…");
             if cm.is_some() {
@@ -216,6 +223,7 @@ mod imp {
                 ID_CSV => own = Some(OwnCommand::ExportCsv),
                 ID_TXT => own = Some(OwnCommand::ExportText),
                 ID_RENAME => own = Some(OwnCommand::Rename),
+                ID_REPLACE => own = Some(OwnCommand::ReplaceSelected),
                 c if c >= SHELL_FIRST => {
                     if let Some(cm) = &cm {
                         let off = (c - SHELL_FIRST) as usize;
@@ -328,7 +336,7 @@ mod imp {
         let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
     }
 
-    pub fn context_menu(_hwnd: isize, _paths: &[String]) -> Option<OwnCommand> {
+    pub fn context_menu(_hwnd: isize, _paths: &[String], _content: bool) -> Option<OwnCommand> {
         None
     }
 }

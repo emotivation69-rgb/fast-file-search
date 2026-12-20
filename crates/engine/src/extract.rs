@@ -123,7 +123,7 @@ pub fn xml_text(xml: &str, text_tags: &[&str], line_tags: &[&str], out: &mut Str
     }
 }
 
-fn unescape(s: &str, out: &mut String) {
+pub fn unescape(s: &str, out: &mut String) {
     let mut rest = s;
     while let Some(a) = rest.find('&') {
         out.push_str(&rest[..a]);

@@ -10,6 +10,7 @@ pub mod fsys;
 pub mod legacy;
 pub mod persist;
 pub mod query;
+pub mod replace;
 pub mod scan;
 pub mod search;
 pub mod segment;

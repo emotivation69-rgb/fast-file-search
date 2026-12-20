@@ -4,6 +4,7 @@
 
 use crate::cancel::CancelToken;
 use crate::config::{expand_env, Schedule, Settings, Target};
+use crate::replace;
 use crate::content::{self, ContentHit, ContentJob, ContentProgress};
 use crate::fsys;
 use crate::watch::{self, WatchEvent};
@@ -356,6 +357,13 @@ impl Engine {
     /// and return its generation. Progress and the end arrive as
     /// [`Event::ContentProgress`]; hits are read with [`Engine::content_rows`].
     pub fn content_search(&self, session: u32, file_filter: &str, text: &str, case: bool, regex: bool) -> u64 {
+        self.content_search_in(session, None, true, file_filter, text, case, regex, false)
+    }
+
+    /// Like [`Engine::content_search`], in `folder` instead of the settings'
+    /// folders when given. An empty `text` lists the files without reading them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn content_search_in(&self, session: u32, folder: Option<&str>, subfolders: bool, file_filter: &str, text: &str, case: bool, regex: bool, phrase: bool) -> u64 {
         let generation = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let cancel = CancelToken::new();
         let hits = Arc::new(Mutex::new(Vec::new()));
@@ -366,11 +374,16 @@ impl Engine {
             let s = self.inner.settings.read();
             let p = &s.performance;
             ContentJob {
-                roots: s.content.folders.iter().map(|f| expand_env(f.trim())).filter(|f| !f.is_empty()).collect(),
+                roots: match folder.map(str::trim).filter(|f| !f.is_empty()) {
+                    Some(f) => vec![expand_env(f)],
+                    None => s.content.folders.iter().map(|f| expand_env(f.trim())).filter(|f| !f.is_empty()).collect(),
+                },
                 file_filter: file_filter.to_string(),
                 text: text.to_string(),
                 case,
                 regex,
+                phrase,
+                subfolders,
                 exclusions: CompiledExclusions::new(&s.exclusions),
                 filters: s.filters.clone(),
                 threads: s.content.threads.clamp(1, 64),
@@ -454,6 +467,50 @@ impl Engine {
         };
         let h = hits.lock();
         Some(indices.iter().filter_map(|&i| h.get(i).map(|x| x.path.clone())).collect())
+    }
+
+    /// Replace `find` with `with` in the files of a content search: the rows
+    /// `indices`, or all of them. Files are rewritten in place.
+    #[allow(clippy::too_many_arguments)]
+    pub fn content_replace(&self, session: u32, generation: u64, indices: Option<&[usize]>, find: &str, with: &str, case: bool, regex: bool) -> Result<replace::Report, String> {
+        let r = replace::Replacer::new(find, with, case, regex)?;
+        let paths: Vec<String> = {
+            let hits = {
+                let c = self.inner.content.lock();
+                c.get(&session).filter(|r| r.generation == generation).ok_or("検索結果が変わりました。もう一度検索してください")?.hits.clone()
+            };
+            let h = hits.lock();
+            match indices {
+                Some(ix) => ix.iter().filter_map(|&i| h.get(i).map(|x| x.path.clone())).collect(),
+                None => h.iter().map(|x| x.path.clone()).collect(),
+            }
+        };
+        let max = self.inner.settings.read().content.max_file_mb.max(1) << 20;
+        self.log(&format!("replace start: {} files, \"{find}\" -> \"{with}\"", paths.len()));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let report = Mutex::new(replace::Report::default());
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    let Some(p) = paths.get(i) else { break };
+                    let o = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replace::replace_file(p, &r, max))).unwrap_or(replace::Outcome::Failed("読み取りエラー".into()));
+                    if let replace::Outcome::Failed(e) = &o {
+                        self.log(&format!("replace failed {p}: {e}"));
+                    }
+                    report.lock().add(p, o);
+                });
+            }
+        });
+        let report = report.into_inner();
+        self.log(&format!("replace end: {} files changed, {} replacements", report.files_changed, report.replacements));
+        // Folders not watched in real time still show the new size and date.
+        let dirs: HashSet<String> = paths.iter().filter_map(|p| Path::new(p).parent().map(|d| d.to_string_lossy().into_owned())).collect();
+        if report.files_changed > 0 {
+            let me = self.clone();
+            std::thread::spawn(move || me.refresh_dirs(&dirs.into_iter().collect::<Vec<_>>()));
+        }
+        Ok(report)
     }
 
     /// Hits `start..start+count` of a content search, in the order found.

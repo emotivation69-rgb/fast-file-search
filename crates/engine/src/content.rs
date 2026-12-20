@@ -33,6 +33,10 @@ pub struct ContentJob {
     pub text: String,
     pub case: bool,
     pub regex: bool,
+    /// The text is one string (may span lines), not words.
+    pub phrase: bool,
+    /// Search the folders' subfolders too.
+    pub subfolders: bool,
     pub exclusions: CompiledExclusions,
     pub filters: Vec<TypeFilter>,
     pub threads: usize,
@@ -71,14 +75,32 @@ pub struct Matcher {
     neg: Vec<Regex>,
 }
 
+/// What a content run does with each file.
+enum Mode {
+    /// No text given: list the files without reading them.
+    List,
+    Search(Matcher),
+}
+
 impl Matcher {
     /// Space-separated words must all appear (anywhere in the file); `"..."`
     /// keeps a phrase together; `-word` / `!word` must not appear. In regex
     /// mode the whole text is one regular expression.
     pub fn new(text: &str, case: bool, regex: bool) -> Result<Matcher, String> {
+        Matcher::with_phrase(text, case, regex, false)
+    }
+
+    /// `phrase`: the whole text is one string to find; a line break in it
+    /// matches either line ending.
+    pub fn with_phrase(text: &str, case: bool, regex: bool, phrase: bool) -> Result<Matcher, String> {
         let build = |p: &str| RegexBuilder::new(p).case_insensitive(!case).size_limit(50 << 20).build().map_err(|e| format!("正規表現の誤り: {e}"));
         let mut m = Matcher { pos: Vec::new(), neg: Vec::new() };
-        if regex {
+        if phrase && !regex {
+            let t = text.replace("\r\n", "\n");
+            if !t.trim().is_empty() {
+                m.pos.push(build(&t.split('\n').map(regex::escape).collect::<Vec<_>>().join(r"\r?\n"))?);
+            }
+        } else if regex {
             if !text.trim().is_empty() {
                 m.pos.push(build(text.trim())?);
             }
@@ -230,7 +252,7 @@ pub type ErrorFn = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 struct Shared {
     tasks: Receiver<Task>,
-    matcher: Matcher,
+    mode: Mode,
     cancel: CancelToken,
     progress: Arc<ContentProgress>,
     max_bytes: u64,
@@ -247,7 +269,7 @@ fn read_capped(path: &str, max: u64) -> std::io::Result<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn long_path(p: &str) -> String {
+pub(crate) fn long_path(p: &str) -> String {
     if p.starts_with(r"\\?\") {
         p.to_string()
     } else if let Some(rest) = p.strip_prefix(r"\\") {
@@ -258,11 +280,19 @@ fn long_path(p: &str) -> String {
 }
 
 #[cfg(not(windows))]
-fn long_path(p: &str) -> String {
+pub(crate) fn long_path(p: &str) -> String {
     p.to_string()
 }
 
 fn process(sh: &Shared, slot: &Slot, t: &Task) {
+    let matcher = match &sh.mode {
+        Mode::Search(m) => m,
+        Mode::List => {
+            sh.progress.hits.fetch_add(1, Ordering::Relaxed);
+            (sh.on_hit)(ContentHit { path: t.path.clone(), name: t.name.clone(), folder: t.folder.clone(), size: t.size, modified_ms: t.modified_ms, count: 0, lines: Vec::new() });
+            return;
+        }
+    };
     let kind = extract::kind_of(&t.ext);
     if kind == extract::Kind::Skip {
         return;
@@ -290,7 +320,7 @@ fn process(sh: &Shared, slot: &Slot, t: &Task) {
         Err(e) => return fail(&e),
     };
     drop(bytes);
-    if let Some((count, lines)) = sh.matcher.search(&text) {
+    if let Some((count, lines)) = matcher.search(&text) {
         if slot.abandoned.load(Ordering::SeqCst) || sh.cancel.is_cancelled() {
             return;
         }
@@ -330,7 +360,7 @@ fn spawn_worker(sh: &Arc<Shared>, slots: &Mutex<Vec<Arc<Slot>>>) {
 /// the search was cancelled. Hits are delivered through `on_hit` as they are
 /// found. Returns an error only for an unusable query or setup.
 pub fn run(job: &ContentJob, cancel: &CancelToken, progress: Arc<ContentProgress>, on_hit: HitFn, on_error: ErrorFn) -> Result<(), String> {
-    let matcher = Matcher::new(&job.text, job.case, job.regex)?;
+    let mode = if job.text.trim().is_empty() { Mode::List } else { Mode::Search(Matcher::with_phrase(&job.text, job.case, job.regex, job.phrase)?) };
     if job.roots.is_empty() {
         return Err("中身検索の対象フォルダが設定されていません（設定 → 中身検索フォルダ）".into());
     }
@@ -338,7 +368,7 @@ pub fn run(job: &ContentJob, cancel: &CancelToken, progress: Arc<ContentProgress
     let filter = query::compile(&normalize_filter(&job.file_filter), "file", &cx);
 
     let (tx, rx): (Sender<Task>, Receiver<Task>) = unbounded();
-    let sh = Arc::new(Shared { tasks: rx, matcher, cancel: cancel.clone(), progress: progress.clone(), max_bytes: job.max_bytes, started: Instant::now(), on_hit, on_error: on_error.clone() });
+    let sh = Arc::new(Shared { tasks: rx, mode, cancel: cancel.clone(), progress: progress.clone(), max_bytes: job.max_bytes, started: Instant::now(), on_hit, on_error: on_error.clone() });
     let local_timeout = Duration::from_secs(120); // CPU-bound parsing of a single local file
     let slots: Mutex<Vec<Arc<Slot>>> = Mutex::new(Vec::new());
     for _ in 0..job.threads.max(1) {
@@ -357,7 +387,7 @@ pub fn run(job: &ContentJob, cancel: &CancelToken, progress: Arc<ContentProgress
                         let net = is_unc(root);
                         let opts = ScanOptions {
                             root: root.clone(),
-                            include_subfolders: true,
+                            include_subfolders: job.subfolders,
                             threads: if net { 4 } else { 8 },
                             timeout: net.then_some(job.network_timeout),
                             probe_timeout: net.then_some(job.probe_timeout),
@@ -479,6 +509,8 @@ mod tests {
             text: "見積".into(),
             case: false,
             regex: false,
+            phrase: false,
+            subfolders: true,
             exclusions: CompiledExclusions::default(),
             filters: crate::config::default_filters(),
             threads: 3,
@@ -502,5 +534,14 @@ mod tests {
         let h = hits2.clone();
         run(&job2, &CancelToken::new(), Arc::new(ContentProgress::default()), Arc::new(move |x: ContentHit| h.lock().push(x.name)), Arc::new(|_: &str, _: &str| {})).unwrap();
         assert_eq!(*hits2.lock(), vec!["b.csv".to_string()]);
+
+        // No text: list the files; without subfolders only the top folder.
+        let job3 = ContentJob { file_filter: String::new(), text: String::new(), subfolders: false, ..job2 };
+        let hits3 = Arc::new(Mutex::new(Vec::new()));
+        let h = hits3.clone();
+        run(&job3, &CancelToken::new(), Arc::new(ContentProgress::default()), Arc::new(move |x: ContentHit| h.lock().push(x.name)), Arc::new(|_: &str, _: &str| {})).unwrap();
+        let mut got = hits3.lock().clone();
+        got.sort();
+        assert_eq!(got, vec!["a.txt", "c.txt", "d.bin"]);
     }
 }
