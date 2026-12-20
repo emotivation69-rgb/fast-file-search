@@ -489,6 +489,7 @@ impl Engine {
         self.log(&format!("replace start: {} files, \"{find}\" -> \"{with}\"", paths.len()));
         let next = std::sync::atomic::AtomicUsize::new(0);
         let report = Mutex::new(replace::Report::default());
+        let for_office: Mutex<Vec<(String, crate::extract::Kind, usize)>> = Mutex::new(Vec::new());
         std::thread::scope(|s| {
             for _ in 0..4 {
                 s.spawn(|| loop {
@@ -498,11 +499,38 @@ impl Engine {
                     if let replace::Outcome::Failed(e) = &o {
                         self.log(&format!("replace failed {p}: {e}"));
                     }
-                    report.lock().add(p, o);
+                    match o {
+                        replace::Outcome::NeedsOffice(kind, n) => for_office.lock().push((p.clone(), kind, n)),
+                        o => report.lock().add(p, o),
+                    }
                 });
             }
         });
-        let report = report.into_inner();
+        let mut report = report.into_inner();
+        // Old Office files: Word / Excel / PowerPoint on this PC do the work.
+        let office = for_office.into_inner();
+        if !office.is_empty() {
+            match &r.plain {
+                None => {
+                    for (p, _, _) in &office {
+                        report.add(p, replace::Outcome::Failed("旧形式（doc・xls・ppt）は正規表現での置換に対応していません".into()));
+                    }
+                }
+                Some((find, with)) => {
+                    let files: Vec<(String, crate::extract::Kind)> = office.iter().map(|(p, k, _)| (p.clone(), *k)).collect();
+                    for (p, res) in crate::office::replace(&files, find, with, r.case) {
+                        let n = office.iter().find(|x| x.0 == p).map(|x| x.2).unwrap_or(1);
+                        match res {
+                            Ok(()) => report.add(&p, replace::Outcome::Changed(n)),
+                            Err(e) => {
+                                self.log(&format!("replace failed {p}: {e}"));
+                                report.add(&p, replace::Outcome::Failed(e));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.log(&format!("replace end: {} files changed, {} replacements", report.files_changed, report.replacements));
         // Folders not watched in real time still show the new size and date.
         let dirs: HashSet<String> = paths.iter().filter_map(|p| Path::new(p).parent().map(|d| d.to_string_lossy().into_owned())).collect();

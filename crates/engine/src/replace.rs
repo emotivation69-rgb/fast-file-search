@@ -13,6 +13,9 @@ use std::io::{Read, Write};
 
 pub struct Replacer {
     re: Regex,
+    /// The plain text to find and its replacement (for Office), `None` for a regex.
+    pub plain: Option<(String, String)>,
+    pub case: bool,
     /// Replacement for `Regex::replace_all` (`$1` works in regex mode).
     with: String,
 }
@@ -29,6 +32,7 @@ impl Replacer {
         if find.is_empty() {
             return Err("探す文字列を入力してください".into());
         }
+        let find_plain = find.clone();
         let pattern = if regex {
             find
         } else {
@@ -37,8 +41,9 @@ impl Replacer {
         };
         let re = RegexBuilder::new(&pattern).case_insensitive(!case).size_limit(50 << 20).build().map_err(|e| format!("正規表現の誤り: {e}"))?;
         let with = with.replace("\r\n", "\n");
+        let plain = (!regex).then(|| (find_plain, with.clone()));
         let with = if regex { with } else { with.replace('$', "$$") };
-        Ok(Replacer { re, with })
+        Ok(Replacer { re, with, plain, case })
     }
 
     /// Replace every match in `s`; `crlf` writes line breaks of the
@@ -58,8 +63,11 @@ pub enum Outcome {
     /// Replaced this many times and saved.
     Changed(usize),
     Unchanged,
-    /// A kind of file that cannot be edited (PDF, old Office formats, binary).
+    /// The text is in a file that cannot be edited (PDF).
     Unsupported,
+    /// An old Office file (doc / xls / ppt) with this many matches: Word,
+    /// Excel or PowerPoint has to do it (see [`crate::office`]).
+    NeedsOffice(Kind, usize),
     Failed(String),
 }
 
@@ -82,6 +90,7 @@ impl Report {
             }
             Outcome::Unchanged => self.unchanged += 1,
             Outcome::Unsupported => self.unsupported.push(path.to_string()),
+            Outcome::NeedsOffice(..) => self.failed.push((path.to_string(), "Office での置換が行われませんでした".into())),
             Outcome::Failed(e) => self.failed.push((path.to_string(), e)),
         }
     }
@@ -96,10 +105,14 @@ pub fn replace_file(path: &str, r: &Replacer, max_bytes: u64) -> Outcome {
         return Outcome::Unchanged;
     }
     if !matches!(kind, Kind::Text | Kind::Word | Kind::Excel | Kind::PowerPoint) {
-        // PDF and old Office files cannot be edited: report them only when
-        // the text is in them.
-        let found = std::fs::read(&lp).ok().and_then(|b| extract::extract(kind, &b).ok().flatten()).is_some_and(|t| r.re.is_match(&t));
-        return if found { Outcome::Unsupported } else { Outcome::Unchanged };
+        // PDF cannot be edited and old Office files go to Office: only
+        // when the text is in them.
+        let found = std::fs::read(&lp).ok().and_then(|b| extract::extract(kind, &b).ok().flatten()).map(|t| r.re.find_iter(&t).filter(|m| !m.is_empty()).count()).unwrap_or(0);
+        return match (found, kind) {
+            (0, _) => Outcome::Unchanged,
+            (n, Kind::Doc | Kind::Xls | Kind::Ppt) => Outcome::NeedsOffice(kind, n),
+            _ => Outcome::Unsupported,
+        };
     }
     let bytes = match std::fs::metadata(&lp) {
         Ok(m) if m.len() > max_bytes => return Outcome::Failed(format!("{} MB を超えるファイルは置換しません", max_bytes >> 20)),

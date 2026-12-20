@@ -456,7 +456,7 @@ async function replace(indices: number[] | null) {
     if (r.failed.length || r.unsupported.length) {
       const lines = [
         ...r.failed.slice(0, 15).map(([p, e]) => `失敗: ${p}\n　${e}`),
-        ...r.unsupported.slice(0, 10).map((p) => `対象外（PDF・旧形式など）: ${p}`),
+        ...r.unsupported.slice(0, 10).map((p) => `対象外（PDF）: ${p}`),
       ];
       alert(`${msg}\n\n${lines.join("\n")}${r.failed.length + r.unsupported.length > 25 ? "\n…（詳しくはスキャンログ）" : ""}`);
     }

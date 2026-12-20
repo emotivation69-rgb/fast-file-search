@@ -8,6 +8,7 @@ pub mod engine;
 pub mod extract;
 pub mod fsys;
 pub mod legacy;
+pub mod office;
 pub mod persist;
 pub mod query;
 pub mod replace;
