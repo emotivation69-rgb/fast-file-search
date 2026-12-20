@@ -11,16 +11,17 @@
       <button id="tab-btn-name" class="tab on" title="Ctrl+1">ファイル名検索</button>
       <button id="tab-btn-content" class="tab" title="Ctrl+2">中身検索</button>
       <button id="tab-btn-rename" class="tab" title="Ctrl+3">ファイル名変換</button>
+      <span class="grow"></span>
+      <button id="btn-targets" class="tabs-settings" title="検索対象・除外・中身検索・表示・キー割り当て">設定</button>
     </nav>
     <section id="tab-name" class="tabpage">
     <header class="toolbar">
-      <input id="q" type="search" placeholder="検索（例: 見積 ext:xlsx dm:thismonth、folder:名前、size:>10mb、*.doc | *.pdf、!backup）" autocomplete="off" spellcheck="false" autofocus />
       <select id="filter" title="対象の種別"></select>
+      <input id="q" type="search" placeholder="検索（例: 見積 ext:xlsx dm:thismonth、folder:名前、size:>10mb、*.doc | *.pdf、!backup）" autocomplete="off" spellcheck="false" autofocus />
       <button id="opt-case" class="toggle" title="大文字と小文字を区別">Aa</button>
       <button id="opt-ww" class="toggle" title="単語単位で一致">ab|</button>
       <button id="opt-regex" class="toggle" title="正規表現">.*</button>
       <button id="opt-path" class="toggle" title="フルパスを対象に検索">パス</button>
-      <button id="btn-targets" title="検索対象・除外・中身検索・表示・キー割り当て">設定</button>
     </header>
     <div id="table">
       <div id="head"></div>
