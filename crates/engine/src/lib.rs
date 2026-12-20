@@ -11,6 +11,7 @@ pub mod legacy;
 pub mod office;
 pub mod persist;
 pub mod query;
+pub mod renamer;
 pub mod replace;
 pub mod scan;
 pub mod search;

@@ -120,13 +120,54 @@ async fn content_replace(window: Window, app: State<'_, App>, generation: u64, i
     tauri::async_runtime::spawn_blocking(move || engine.content_replace(session, generation, indices.as_deref(), &find, &with, case, regex)).await.map_err(|e| e.to_string())?
 }
 
+// ------------------------------------------------------------------ file name conversion tab
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn rename_list(app: State<'_, App>, dir: String, folders: bool, exclude_hidden: bool, filter: String, sort: ffs_engine::renamer::SortBy, descending: bool) -> Result<Vec<ffs_engine::renamer::Item>, String> {
+    let filters = app.engine.settings().filters;
+    tauri::async_runtime::spawn_blocking(move || {
+        ffs_engine::renamer::list(&ffs_engine::renamer::ListOptions { dir: &dir, folders, exclude_hidden, filter: &filter, sort, descending, filters: &filters })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Rename (old, new) pairs in `dir`. Nothing is renamed when a new name is unusable.
+#[tauri::command]
+async fn rename_apply(app: State<'_, App>, dir: String, pairs: Vec<(String, String)>) -> Result<ffs_engine::renamer::RenameReport, String> {
+    let engine = app.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let r = ffs_engine::renamer::apply(&dir, &pairs);
+        if r.as_ref().is_ok_and(|r| !r.done.is_empty()) {
+            engine.refresh_dirs(&[dir]);
+        }
+        r
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Set modification times: (name, ms since 1970). Returns the failures.
+#[tauri::command]
+async fn rename_set_times(app: State<'_, App>, dir: String, items: Vec<(String, i64)>) -> Result<Vec<(String, String)>, String> {
+    let engine = app.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let failed = ffs_engine::renamer::set_modified(&dir, &items);
+        engine.refresh_dirs(&[dir]);
+        failed
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 /// Folder picker for the content tab. `None` = cancelled.
 #[tauri::command]
-async fn pick_folder(window: Window, start: Option<String>) -> Option<String> {
+async fn pick_folder(window: Window, start: Option<String>, title: Option<String>) -> Option<String> {
     #[cfg(windows)]
     {
         tauri::async_runtime::spawn_blocking(move || {
-            let mut d = rfd::FileDialog::new().set_parent(&window).set_title("検索するフォルダを選択");
+            let mut d = rfd::FileDialog::new().set_parent(&window).set_title(title.as_deref().unwrap_or("検索するフォルダを選択"));
             if let Some(s) = start.filter(|s| std::path::Path::new(s).is_dir()) {
                 d = d.set_directory(s);
             }
@@ -138,7 +179,7 @@ async fn pick_folder(window: Window, start: Option<String>) -> Option<String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = (window, start);
+        let _ = (window, start, title);
         None
     }
 }
@@ -626,6 +667,9 @@ fn main() {
             rename_item,
             content_replace,
             pick_folder,
+            rename_list,
+            rename_apply,
+            rename_set_times,
             rows,
             selection_size,
             status,

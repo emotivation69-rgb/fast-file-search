@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { initContent, onContentProgress, setContentFolders, focusContent, type ContentProgress } from "./content";
+import { initRename, focusRename } from "./rename";
 
 // ------------------------------------------------------------------ types
 
@@ -868,7 +869,6 @@ const lines = (s: string) =>
     .filter(Boolean);
 
 $("btn-targets").addEventListener("click", () => openSettings());
-$("c-edit-folders").addEventListener("click", () => openSettings("h-content"));
 
 async function openSettings(section?: string) {
   draft = await invoke<Settings>("get_settings");
@@ -1017,20 +1017,21 @@ window.addEventListener("storage", (ev) => {
 
 // ------------------------------------------------------------------ tabs
 
-type Tab = "name" | "content";
+type Tab = "name" | "content" | "rename";
+const TABS: Tab[] = ["name", "content", "rename"];
 function showTab(t: Tab) {
-  $("tab-name").hidden = t !== "name";
-  $("tab-content").hidden = t !== "content";
-  $("tab-btn-name").classList.toggle("on", t === "name");
-  $("tab-btn-content").classList.toggle("on", t === "content");
+  for (const x of TABS) {
+    $(`tab-${x}`).hidden = t !== x;
+    $(`tab-btn-${x}`).classList.toggle("on", t === x);
+  }
   localStorage.setItem("tab", t);
   if (t === "name") {
     render();
     q.focus();
-  } else focusContent();
+  } else if (t === "content") focusContent();
+  else focusRename();
 }
-$("tab-btn-name").addEventListener("click", () => showTab("name"));
-$("tab-btn-content").addEventListener("click", () => showTab("content"));
+for (const t of TABS) $(`tab-btn-${t}`).addEventListener("click", () => showTab(t));
 document.addEventListener("keydown", (ev) => {
   if (dlg.open) return;
   if (ev.ctrlKey && ev.key === "1") {
@@ -1039,9 +1040,13 @@ document.addEventListener("keydown", (ev) => {
   } else if (ev.ctrlKey && ev.key === "2") {
     ev.preventDefault();
     showTab("content");
+  } else if (ev.ctrlKey && ev.key === "3") {
+    ev.preventDefault();
+    showTab("rename");
   } else if (ev.ctrlKey && ev.key === "Tab") {
     ev.preventDefault();
-    showTab($("tab-name").hidden ? "name" : "content");
+    const cur = TABS.findIndex((x) => !$(`tab-${x}`).hidden);
+    showTab(TABS[(cur + (ev.shiftKey ? TABS.length - 1 : 1)) % TABS.length]);
   }
 });
 
@@ -1075,4 +1080,5 @@ invoke<Settings>("get_settings").then((s) => {
   applyTheme(s.appearance.theme);
   runSearch();
 });
-showTab(localStorage.getItem("tab") === "content" ? "content" : "name");
+initRename();
+showTab(TABS.includes(localStorage.getItem("tab") as Tab) ? (localStorage.getItem("tab") as Tab) : "name");

@@ -10,6 +10,7 @@
     <nav class="tabs">
       <button id="tab-btn-name" class="tab on" title="Ctrl+1">ファイル名検索</button>
       <button id="tab-btn-content" class="tab" title="Ctrl+2">中身検索</button>
+      <button id="tab-btn-rename" class="tab" title="Ctrl+3">ファイル名変換</button>
     </nav>
     <section id="tab-name" class="tabpage">
     <header class="toolbar">
@@ -57,7 +58,6 @@
           <button id="c-folder-clear" class="small" hidden title="選んだフォルダをやめて、設定の中身検索フォルダに戻す">×</button>
           <label class="chk" title="選んだフォルダの下のフォルダも全部対象にする"><input type="checkbox" id="c-sub" /> サブ対象</label>
           <button id="c-browse" title="検索するフォルダを1つ選ぶ（中のファイルを一覧表示）">参照…</button>
-          <button id="c-edit-folders" class="small" title="設定の中身検索フォルダ">設定</button>
         </div>
         <label class="lbl" for="c-repl">置換文字列</label>
         <textarea id="c-repl" rows="1" placeholder="置き換え後の文字列（空欄 = 削除）" autocomplete="off" spellcheck="false"></textarea>
@@ -78,6 +78,89 @@
       <div id="c-preview"></div>
       <footer class="statusbar"><span id="c-status">対象ファイルと探す文字列を入れて Enter（探す文字列が空欄ならフォルダ内のファイルを一覧表示）</span></footer>
     </section>
+
+    <section id="tab-rename" class="tabpage" hidden>
+      <header class="rtool">
+        <button id="r-browse" title="名前を変えるファイルがあるフォルダを選ぶ（そのフォルダだけが対象）">参照…</button>
+        <span id="r-dir" class="rdir">フォルダを選んでください</span>
+        <label class="lbl" for="r-filter">対象ファイル</label>
+        <input id="r-filter" type="search" placeholder=".jpg .png　*.mp3　見積*（空欄 = すべて）" autocomplete="off" spellcheck="false" />
+        <span class="lbl">対象</span>
+        <label class="chk"><input type="radio" name="r-kind" value="file" checked /> ファイル</label>
+        <label class="chk"><input type="radio" name="r-kind" value="folder" /> フォルダ</label>
+        <label class="chk"><input type="checkbox" id="r-hidden" checked /> 隠し除外</label>
+        <label class="lbl" for="r-sort">並び替え</label>
+        <select id="r-sort">
+          <option value="name">名前順</option>
+          <option value="created">作成日時</option>
+          <option value="modified">更新日時</option>
+          <option value="shot">撮影日時（写真の Exif）</option>
+          <option value="track">トラック番号（MP3 のタグ）</option>
+        </select>
+        <button id="r-desc" class="toggle" title="逆順（新しい順・大きい順）">逆順</button>
+      </header>
+      <div class="rpanes">
+        <div class="rpane">
+          <div class="rhead"><span class="rtitle">現在の名前</span><span id="r-count" class="lbl"></span><span class="grow"></span><button id="r-rename" class="primary" title="右の名前を左の各項目に付ける">← RENAME</button></div>
+          <textarea id="r-left" class="rtext" readonly wrap="off" spellcheck="false"></textarea>
+        </div>
+        <div class="rpane">
+          <div class="rhead"><button id="r-copy" class="primary" title="左の名前を右に写す">→ 複写</button><button id="r-clear" title="右を空にする">クリア</button><span id="r-right-title" class="rtitle">新しい名前</span><span class="grow"></span><button id="r-undo-rename" hidden title="直前の RENAME を取り消して元の名前に戻す">RENAME を元に戻す</button></div>
+          <textarea id="r-right" class="rtext" wrap="off" spellcheck="false" placeholder="→ 複写 で左の名前が入ります。1行に1つ、左と同じ行の項目の新しい名前です。直接書き換えても構いません。"></textarea>
+        </div>
+      </div>
+      <div class="rops">
+        <div class="rop"><b>追加</b>
+          <input id="r-add" class="w12" placeholder="追加する文字" spellcheck="false" />
+          <button id="r-add-head" title="名前の先頭に追加">前</button><button id="r-add-tail" title="名前の後ろ（拡張子の前）に追加">後</button>
+          <span class="sep"></span><span class="lbl">拡張子</span><input id="r-ext" class="w6" placeholder="例: txt" spellcheck="false" />
+          <label class="chk" title="オン: 今の拡張子と入れ替え　オフ: 後ろに追加"><input type="checkbox" id="r-ext-swap" /> 入替</label>
+          <button id="r-ext-go">実行</button>
+        </div>
+        <div class="rop"><b>置換</b>
+          <span class="lbl">検索</span><input id="r-find" class="w12" spellcheck="false" />
+          <span class="lbl">置換</span><input id="r-with" class="w12" placeholder="空欄 = 削除" spellcheck="false" />
+          <button id="r-replace">置換</button><span class="lbl">（Ctrl+Z で戻せます）</span>
+        </div>
+        <div class="rop"><b>規則性</b>
+          <span class="lbl">連番</span><input id="r-num" class="w5" value="0001" spellcheck="false" title="この数字から順に。桁数もこのとおり（0001 → 0001, 0002…）" />
+          <span class="lbl">連結子</span><input id="r-join" class="w3" value="_" spellcheck="false" />
+          <label class="chk"><input type="radio" name="r-base" value="orig" checked /> 元の名前</label>
+          <label class="chk"><input type="radio" name="r-base" value="other" /> その他文字列</label>
+          <input id="r-other" class="w12" spellcheck="false" />
+          <span class="sep"></span>
+          <label class="chk"><input type="radio" name="r-pos" value="head" checked /> 始</label>
+          <label class="chk"><input type="radio" name="r-pos" value="tail" /> 後</label>
+          <button id="r-seq">実行</button>
+        </div>
+        <div class="rop"><b>変換</b>
+          <button id="r-lower">大文字→小文字</button><button id="r-upper">小文字→大文字</button>
+          <button id="r-half">全角→半角</button><button id="r-full">半角→全角</button>
+        </div>
+        <div class="rop rop-date"><b>更新日時</b>
+          <button id="r-date-edit" title="右側に各項目の更新日時を表示して書き換えます">修正する</button>
+          <span id="r-date-tools" class="rdate" hidden>
+            <span class="lbl">年</span><input id="r-y" class="w4" /><span class="lbl">月</span><input id="r-mo" class="w2" /><span class="lbl">日</span><input id="r-d" class="w2" />
+            <span class="lbl">時</span><input id="r-h" class="w2" /><span class="lbl">分</span><input id="r-mi" class="w2" /><span class="lbl">秒</span><input id="r-s" class="w2" />
+            <button id="r-date-bulk" title="入力した欄だけ、すべての行を置き換え">一括実行</button>
+            <span class="sep"></span>
+            <button id="r-date-done" class="primary">完了する</button><button id="r-date-cancel">やめる</button>
+          </span>
+        </div>
+      </div>
+      <footer class="statusbar"><span id="r-status">参照でフォルダを選び、→ 複写 してから右側を書き換えて ← RENAME</span></footer>
+    </section>
+
+    <dialog id="dlg-ask">
+      <form method="dialog" class="dlg rdlg">
+        <h2 id="ask-title"></h2>
+        <p id="ask-text" class="pre"></p>
+        <div class="dlg-buttons">
+          <button value="ok" class="primary">はい</button>
+          <button value="cancel">いいえ</button>
+        </div>
+      </form>
+    </dialog>
 
     <dialog id="dlg-replace">
       <form method="dialog" class="dlg rdlg">
