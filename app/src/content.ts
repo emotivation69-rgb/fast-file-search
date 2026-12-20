@@ -3,6 +3,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { fileKeys } from "./filekeys";
 
 export interface ContentProgress {
   type: "content_progress";
@@ -289,7 +290,8 @@ list.addEventListener("contextmenu", (ev) => {
   contextMenu();
 });
 
-listWrap.addEventListener("keydown", (ev) => {
+function listKey(ev: KeyboardEvent) {
+  if (sel.size && fileKeys(ev, gen, selected(), "content", () => setStatus("削除しました（一覧は次の検索で更新されます）"))) return;
   const page = Math.max(1, Math.floor(listWrap.clientHeight / 24) - 1);
   const moves: Record<string, number> = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page };
   if (ev.key in moves) {
@@ -301,17 +303,14 @@ listWrap.addEventListener("keydown", (ev) => {
   } else if (ev.key === "End") {
     ev.preventDefault();
     select(hits.length - 1, ev);
-  } else if (ev.key === "Enter") {
+  } else if (ev.key === "Enter" && !ev.altKey) {
     ev.preventDefault();
     if (ev.ctrlKey && cursor >= 0) invoke("reveal_item", { generation: gen, index: cursor, source: "content" });
     else openSelected();
   } else if (ev.key === "ContextMenu" || (ev.key === "F10" && ev.shiftKey)) {
     ev.preventDefault();
     contextMenu();
-  } else if (ev.key === "c" && ev.ctrlKey && sel.size) {
-    ev.preventDefault();
-    invoke("copy_items", { generation: gen, indices: selected(), full: !ev.shiftKey, source: "content" });
-  } else if (ev.key === "a" && ev.ctrlKey) {
+  } else if (ev.code === "KeyA" && ev.ctrlKey) {
     ev.preventDefault();
     sel.clear();
     for (let i = 0; i < Math.min(hits.length, MAX_ROWS); i++) sel.add(i);
@@ -319,6 +318,10 @@ listWrap.addEventListener("keydown", (ev) => {
   } else if (ev.key === "Escape" && running) {
     stop();
   }
+}
+listWrap.addEventListener("keydown", listKey);
+document.addEventListener("keydown", (ev) => {
+  if (ev.target === document.body && !$("tab-content").hidden && !ev.defaultPrevented) listKey(ev);
 });
 
 // ------------------------------------------------------------------ toolbar

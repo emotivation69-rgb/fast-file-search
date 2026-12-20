@@ -269,6 +269,148 @@ mod imp {
     }
 }
 
+/// Explorer's keyboard commands on a selection: Ctrl+C / Ctrl+X put the
+/// files themselves on the clipboard, Delete / Shift+Delete go through the
+/// Windows file operation (its own confirmations, recycle bin, progress).
+#[cfg(windows)]
+pub mod fileops {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{HANDLE, HWND, POINT};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, IDataObject, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Ole::CF_HDROP;
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{
+        FileOperation, IFileOperation, IShellItemArray, SHCreateShellItemArrayFromIDLists, SHMultiFileProperties, SHParseDisplayName, BHID_DataObject, DROPFILES, FILEOPERATION_FLAGS, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING,
+    };
+
+    /// Files on the clipboard, as Explorer puts them: paste in Explorer copies
+    /// (or moves, when `cut`).
+    pub fn set_clipboard_files(hwnd_raw: isize, paths: &[String], cut: bool) -> Result<(), String> {
+        // DROPFILES header, then each path in UTF-16 with a NUL, then a final NUL.
+        let mut wide: Vec<u16> = Vec::new();
+        for p in paths {
+            wide.extend(p.encode_utf16());
+            wide.push(0);
+        }
+        wide.push(0);
+        let header = std::mem::size_of::<DROPFILES>();
+        unsafe {
+            let size = header + wide.len() * 2;
+            let h = GlobalAlloc(GMEM_MOVEABLE, size).map_err(|e| e.to_string())?;
+            let ptr = GlobalLock(h) as *mut u8;
+            if ptr.is_null() {
+                return Err("clipboard memory".into());
+            }
+            let df = DROPFILES { pFiles: header as u32, pt: POINT::default(), fNC: false.into(), fWide: true.into() };
+            std::ptr::write_unaligned(ptr as *mut DROPFILES, df);
+            std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr.add(header), wide.len() * 2);
+            let _ = GlobalUnlock(h);
+
+            let effect = GlobalAlloc(GMEM_MOVEABLE, 4).map_err(|e| e.to_string())?;
+            let ep = GlobalLock(effect) as *mut u32;
+            if !ep.is_null() {
+                // DROPEFFECT_MOVE = 2 (cut), DROPEFFECT_COPY = 1.
+                *ep = if cut { 2 } else { 1 };
+            }
+            let _ = GlobalUnlock(effect);
+
+            let mut opened = false;
+            for _ in 0..10 {
+                if OpenClipboard(Some(HWND(hwnd_raw as *mut core::ffi::c_void))).is_ok() {
+                    opened = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            if !opened {
+                return Err("クリップボードを開けませんでした".into());
+            }
+            let _ = EmptyClipboard();
+            let r = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(h.0)));
+            let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+            let _ = SetClipboardData(fmt, Some(HANDLE(effect.0)));
+            let _ = CloseClipboard();
+            r.map(|_| ()).map_err(|e| e.to_string())
+        }
+    }
+
+    fn item_array(paths: &[String]) -> Option<(IShellItemArray, Vec<*mut ITEMIDLIST>)> {
+        unsafe {
+            let mut pidls: Vec<*mut ITEMIDLIST> = Vec::new();
+            for p in paths {
+                let w: Vec<u16> = p.encode_utf16().chain(Some(0)).collect();
+                let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+                if SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None).is_ok() && !pidl.is_null() {
+                    pidls.push(pidl);
+                }
+            }
+            let ids: Vec<*const ITEMIDLIST> = pidls.iter().map(|&p| p as *const ITEMIDLIST).collect();
+            match SHCreateShellItemArrayFromIDLists(&ids) {
+                Ok(a) if !ids.is_empty() => Some((a, pidls)),
+                _ => {
+                    free(pidls);
+                    None
+                }
+            }
+        }
+    }
+
+    fn free(pidls: Vec<*mut ITEMIDLIST>) {
+        for p in pidls {
+            unsafe { CoTaskMemFree(Some(p as *const core::ffi::c_void)) };
+        }
+    }
+
+    /// Delete like Explorer: to the recycle bin, or for good with `permanent`
+    /// (Shift+Delete). Windows asks for confirmation as it does in Explorer.
+    /// Blocks until done; call from a worker thread. Returns false if the user
+    /// cancelled or nothing was deleted.
+    pub fn delete(hwnd_raw: isize, paths: &[String], permanent: bool) -> Result<bool, String> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
+            let _ = op.SetOwnerWindow(HWND(hwnd_raw as *mut core::ffi::c_void));
+            let flags = if permanent { FOF_WANTNUKEWARNING } else { FILEOPERATION_FLAGS(FOF_ALLOWUNDO.0 | FOFX_RECYCLEONDELETE.0 | FOF_WANTNUKEWARNING.0) };
+            op.SetOperationFlags(flags).map_err(|e| e.to_string())?;
+            let Some((arr, pidls)) = item_array(paths) else { return Err("項目が見つかりません".into()) };
+            let r = op.DeleteItems(&arr).and_then(|_| op.PerformOperations());
+            free(pidls);
+            let aborted = op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(false);
+            match r {
+                Ok(()) => Ok(!aborted),
+                // Cancelled in the confirmation: not an error.
+                Err(e) if e.code().0 as u32 == 0x8007_04C7 => Ok(false),
+                Err(e) => Err(e.message().to_string()),
+            }
+        }
+    }
+
+    /// The Properties window of the items (Alt+Enter). Call on the UI thread.
+    pub fn properties(paths: &[String]) {
+        unsafe {
+            if let Some((arr, pidls)) = item_array(paths) {
+                if let Ok(data) = arr.BindToHandler::<_, IDataObject>(None::<&windows::Win32::System::Com::IBindCtx>, &BHID_DataObject) {
+                    let _ = SHMultiFileProperties(&data, 0);
+                }
+                free(pidls);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub mod fileops {
+    pub fn set_clipboard_files(_hwnd: isize, _paths: &[String], _cut: bool) -> Result<(), String> {
+        Err("Windows only".into())
+    }
+    pub fn delete(_hwnd: isize, _paths: &[String], _permanent: bool) -> Result<bool, String> {
+        Err("Windows only".into())
+    }
+    pub fn properties(_paths: &[String]) {}
+}
+
 #[cfg(windows)]
 mod drag {
     use std::sync::Once;

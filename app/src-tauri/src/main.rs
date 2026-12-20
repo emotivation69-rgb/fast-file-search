@@ -218,6 +218,47 @@ fn copy_items(window: Window, app: State<App>, generation: u64, indices: Vec<usi
     Ok(())
 }
 
+/// Explorer's keyboard commands on the selection: "copy" / "cut" (files to
+/// the clipboard), "delete" (recycle bin), "delete_permanent" (Shift+Delete),
+/// "properties" (Alt+Enter).
+#[tauri::command]
+async fn file_op(window: Window, app: State<'_, App>, generation: u64, indices: Vec<usize>, source: Option<String>, op: String) -> Result<bool, String> {
+    let p = paths(&window, &app, generation, &indices, &source)?;
+    if p.is_empty() {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+    #[cfg(not(windows))]
+    let hwnd = 0isize;
+    match op.as_str() {
+        "copy" | "cut" => {
+            let cut = op == "cut";
+            tauri::async_runtime::spawn_blocking(move || shell::fileops::set_clipboard_files(hwnd, &p, cut)).await.map_err(|e| e.to_string())??;
+            Ok(true)
+        }
+        "delete" | "delete_permanent" => {
+            let permanent = op == "delete_permanent";
+            let engine = app.engine.clone();
+            // Its own STA thread: Windows shows the confirmation and progress there.
+            let worker = std::thread::spawn(move || {
+                let r = shell::fileops::delete(hwnd, &p, permanent);
+                if r.as_ref().is_ok_and(|done| *done) {
+                    let dirs: std::collections::HashSet<String> = p.iter().filter_map(|x| std::path::Path::new(x).parent().map(|d| d.to_string_lossy().into_owned())).collect();
+                    engine.refresh_dirs(&dirs.into_iter().collect::<Vec<_>>());
+                }
+                r
+            });
+            tauri::async_runtime::spawn_blocking(move || worker.join()).await.map_err(|e| e.to_string())?.map_err(|_| "削除の処理が異常終了しました".to_string())?
+        }
+        "properties" => {
+            window.run_on_main_thread(move || shell::fileops::properties(&p)).map_err(|e| e.to_string())?;
+            Ok(true)
+        }
+        _ => Err(format!("unknown operation {op}")),
+    }
+}
+
 fn file_name(p: &str) -> String {
     p.rsplit(['\\', '/']).next().unwrap_or(p).to_string()
 }
@@ -668,6 +709,7 @@ fn main() {
             content_replace,
             pick_folder,
             rename_list,
+            file_op,
             rename_apply,
             rename_set_times,
             rows,

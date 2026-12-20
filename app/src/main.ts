@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { initContent, onContentProgress, setContentFolders, focusContent, type ContentProgress } from "./content";
 import { initRename, focusRename } from "./rename";
+import { fileKeys } from "./filekeys";
 
 // ------------------------------------------------------------------ types
 
@@ -716,7 +717,13 @@ document.addEventListener("contextmenu", (ev) => {
   if (!(t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement)) ev.preventDefault();
 });
 
-viewport.addEventListener("keydown", (ev) => {
+function listKey(ev: KeyboardEvent) {
+  if (sel.size && fileKeys(ev, gen, selectedIndices(), null, () => runSearch(true))) return;
+  if (ev.key === "F5") {
+    ev.preventDefault();
+    runSearch(true);
+    return;
+  }
   const page = Math.max(1, Math.floor(viewport.clientHeight / ROW_H) - 1);
   const moves: Record<string, number> = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page };
   if (ev.key in moves) {
@@ -728,7 +735,7 @@ viewport.addEventListener("keydown", (ev) => {
   } else if (ev.key === "End") {
     ev.preventDefault();
     selectTo(count - 1, ev);
-  } else if (ev.key === "Enter") {
+  } else if (ev.key === "Enter" && !ev.altKey) {
     ev.preventDefault();
     if (ev.ctrlKey && cursor >= 0) invoke("reveal_item", { generation: gen, index: cursor });
     else openSelected();
@@ -738,10 +745,7 @@ viewport.addEventListener("keydown", (ev) => {
   } else if (ev.key === "ContextMenu" || (ev.key === "F10" && ev.shiftKey)) {
     ev.preventDefault();
     showContextMenu();
-  } else if (ev.key === "c" && ev.ctrlKey && sel.size) {
-    ev.preventDefault();
-    invoke("copy_items", { generation: gen, indices: selectedIndices(), full: !ev.shiftKey });
-  } else if (ev.key === "a" && ev.ctrlKey) {
+  } else if (ev.code === "KeyA" && ev.ctrlKey) {
     ev.preventDefault();
     sel.clear();
     for (let i = 0; i < count; i++) sel.add(i);
@@ -749,6 +753,11 @@ viewport.addEventListener("keydown", (ev) => {
   } else if (ev.key.length === 1 && !ev.ctrlKey && !ev.altKey) {
     q.focus(); // typing in the list goes to the search box
   }
+}
+viewport.addEventListener("keydown", listKey);
+// After a menu or a dialog the focus can be on the page itself: the list keys still work.
+document.addEventListener("keydown", (ev) => {
+  if (ev.target === document.body && !$("tab-name").hidden && !ev.defaultPrevented) listKey(ev);
 });
 
 q.addEventListener("input", () => runSearch());
