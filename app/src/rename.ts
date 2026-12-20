@@ -26,6 +26,9 @@ const filter = $<HTMLInputElement>("r-filter");
 const sortSel = $<HTMLSelectElement>("r-sort");
 
 let dir = "";
+/** Everything listed in the folder. */
+let listed: Item[] = [];
+/** The items still on the left (lines deleted there are left out). */
 let items: Item[] = [];
 /** Bumped on each reload of the left list; RENAME needs a copy of this very list. */
 let listVersion = 0;
@@ -48,7 +51,7 @@ async function load(keepRightIfSame = false) {
   if (!dir) return;
   const before = items.map((i) => i.name).join("\n");
   try {
-    items = await invoke<Item[]>("rename_list", {
+    listed = await invoke<Item[]>("rename_list", {
       dir,
       folders: kind() === "folder",
       excludeHidden: $<HTMLInputElement>("r-hidden").checked,
@@ -57,9 +60,10 @@ async function load(keepRightIfSame = false) {
       descending,
     });
   } catch (e) {
-    items = [];
+    listed = [];
     status(String(e));
   }
+  items = listed.slice();
   listVersion++;
   const same = items.map((i) => i.name).join("\n") === before;
   if (keepRightIfSame && same) copiedVersion = listVersion;
@@ -72,6 +76,30 @@ async function load(keepRightIfSame = false) {
       (copiedVersion !== listVersion && right.value ? " ・ 左の一覧が変わりました。→ 複写 してから RENAME してください" : ""),
   );
 }
+
+/** The left side was edited: keep the items whose lines remain (deleting a line leaves the item out). */
+function readLeft() {
+  const byName = new Map(listed.map((i) => [i.name, i]));
+  const kept: Item[] = [];
+  const unknown: string[] = [];
+  for (const raw of left.value.replace(/\r/g, "").split("\n")) {
+    const name = raw.split("\t")[0];
+    if (!name.trim()) continue;
+    const it = byName.get(name);
+    if (it) kept.push(it);
+    else unknown.push(name);
+  }
+  return { kept, unknown };
+}
+
+left.addEventListener("input", () => {
+  const { kept, unknown } = readLeft();
+  items = kept;
+  listVersion++;
+  $("r-count").textContent = `${n(items.length)} 件`;
+  if (unknown.length) status(`左側は行の削除だけができます。変更された行は対象外になります: ${unknown.slice(0, 3).join("、")}${unknown.length > 3 ? " ほか" : ""}`);
+  else status(`${n(listed.length - items.length)} 件を対象外にしました（左側の行を削除）${right.value ? " ・ → 複写 してから RENAME してください" : ""}`);
+});
 
 function showLeft() {
   const withKey = (sortSel.value === "shot" || sortSel.value === "track") && savedNames === null;
@@ -289,6 +317,7 @@ const fmt = (ms: number) => {
 const DATE_RE = /^\s*(\d{1,4})\/(\d{1,2})\/(\d{1,2})\s+(\d{1,2}):(\d{1,2}):(\d{1,2})\s*$/;
 
 function setDating(on: boolean) {
+  left.readOnly = on;
   $("r-date-tools").hidden = !on;
   $("r-date-edit").hidden = on;
   document.querySelector(".rops")!.classList.toggle("dating", on);

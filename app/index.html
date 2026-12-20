@@ -43,8 +43,12 @@
 
     <section id="tab-content" class="tabpage" hidden>
       <header class="ctool">
-        <label class="lbl" for="c-files">対象ファイル</label>
-        <input id="c-files" type="search" placeholder="例: .xlsx .docx　*.txt　ext:csv;log　見積*　（空欄 = すべて）" autocomplete="off" spellcheck="false" />
+        <div class="cfolders">
+          <span class="lbl">検索フォルダ:</span> <span id="c-folders"></span>
+          <button id="c-folder-clear" class="small" hidden title="選んだフォルダをやめて、設定の中身検索フォルダに戻す">×</button>
+          <label class="chk" title="選んだフォルダの下のフォルダも全部対象にする"><input type="checkbox" id="c-sub" /> サブ対象</label>
+          <button id="c-browse" title="検索するフォルダを1つ選ぶ（中のファイルを一覧表示）">参照…</button>
+        </div>
         <label class="lbl" for="c-text">探す文字列</label>
         <textarea id="c-text" rows="1" placeholder="例: 見積 2024（スペース = AND、&quot;語句&quot;、-除外）　空欄で Enter = フォルダ内の一覧" autocomplete="off" spellcheck="false"></textarea>
         <div class="cbtns">
@@ -53,12 +57,8 @@
           <button id="c-go" class="primary" title="Enter">検索</button>
           <button id="c-stop" hidden title="Esc">停止</button>
         </div>
-        <div class="cfolders">
-          <span class="lbl">検索フォルダ:</span> <span id="c-folders"></span>
-          <button id="c-folder-clear" class="small" hidden title="選んだフォルダをやめて、設定の中身検索フォルダに戻す">×</button>
-          <label class="chk" title="選んだフォルダの下のフォルダも全部対象にする"><input type="checkbox" id="c-sub" /> サブ対象</label>
-          <button id="c-browse" title="検索するフォルダを1つ選ぶ（中のファイルを一覧表示）">参照…</button>
-        </div>
+        <label class="lbl" for="c-files">対象ファイル</label>
+        <input id="c-files" type="search" placeholder="例: .xlsx .docx　*.txt　ext:csv;log　見積*　（空欄 = すべて）" autocomplete="off" spellcheck="false" />
         <label class="lbl" for="c-repl">置換文字列</label>
         <textarea id="c-repl" rows="1" placeholder="置き換え後の文字列（空欄 = 削除）" autocomplete="off" spellcheck="false"></textarea>
         <div class="cbtns">
@@ -102,7 +102,7 @@
       <div class="rpanes">
         <div class="rpane">
           <div class="rhead"><span class="rtitle">現在の名前</span><span id="r-count" class="lbl"></span><span class="grow"></span><button id="r-rename" class="primary" title="右の名前を左の各項目に付ける">← RENAME</button></div>
-          <textarea id="r-left" class="rtext" readonly wrap="off" spellcheck="false"></textarea>
+          <textarea id="r-left" class="rtext" wrap="off" spellcheck="false" title="行を削除すると、その項目は対象外になります"></textarea>
         </div>
         <div class="rpane">
           <div class="rhead"><button id="r-copy" class="primary" title="左の名前を右に写す">→ 複写</button><button id="r-clear" title="右を空にする">クリア</button><span id="r-right-title" class="rtitle">新しい名前</span><span class="grow"></span><button id="r-undo-rename" hidden title="直前の RENAME を取り消して元の名前に戻す">RENAME を元に戻す</button></div>
@@ -136,8 +136,8 @@
         <div class="rop"><b>変換</b>
           <button id="r-lower">大文字→小文字</button><button id="r-upper">小文字→大文字</button>
           <button id="r-half">全角→半角</button><button id="r-full">半角→全角</button>
-        </div>
-        <div class="rop rop-date"><b>更新日時</b>
+          <span class="sep"></span>
+          <span class="rop-date"><span class="lbl">更新日時</span>
           <button id="r-date-edit" title="右側に各項目の更新日時を表示して書き換えます">修正する</button>
           <span id="r-date-tools" class="rdate" hidden>
             <span class="lbl">年</span><input id="r-y" class="w4" /><span class="lbl">月</span><input id="r-mo" class="w2" /><span class="lbl">日</span><input id="r-d" class="w2" />
@@ -145,6 +145,7 @@
             <button id="r-date-bulk" title="入力した欄だけ、すべての行を置き換え">一括実行</button>
             <span class="sep"></span>
             <button id="r-date-done" class="primary">完了する</button><button id="r-date-cancel">やめる</button>
+          </span>
           </span>
         </div>
       </div>

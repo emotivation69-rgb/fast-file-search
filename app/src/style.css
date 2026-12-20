@@ -137,5 +137,6 @@ mark { background: var(--mark); color: var(--mark-fg); border-radius: 2px; }
 .sep { width: 1px; height: 18px; background: var(--line); margin: 0 4px; }
 .rdate { display: inline-flex; flex-wrap: wrap; gap: 5px; align-items: center; }
 .rdate[hidden] { display: none; }
-.rops.dating .rop:not(.rop-date) { opacity: 0.4; pointer-events: none; }
+.rop-date { display: inline-flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+.rops.dating .rop > :not(.rop-date):not(b) { opacity: 0.4; pointer-events: none; }
 .pre { white-space: pre-wrap; }
