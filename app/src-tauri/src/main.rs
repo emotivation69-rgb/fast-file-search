@@ -397,6 +397,18 @@ mod autostart {
         }
     }
 
+    pub fn elevated() -> bool {
+        unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() }
+    }
+
+    /// Delete the old elevated task and make sure the Run key starts the app.
+    pub fn retire_old_task() {
+        let _ = run("schtasks.exe", &["/Delete", "/TN", OLD_TASK, "/F"]);
+        if !enabled() {
+            let _ = set(true);
+        }
+    }
+
     /// Replace the old elevated task by the Run key (once).
     pub fn migrate() {
         if run("schtasks.exe", &["/Query", "/TN", OLD_TASK]) {
@@ -410,6 +422,10 @@ mod autostart {
 #[cfg(not(windows))]
 mod autostart {
     pub fn migrate() {}
+    pub fn elevated() -> bool {
+        false
+    }
+    pub fn retire_old_task() {}
     pub fn enabled() -> bool {
         false
     }
@@ -483,10 +499,23 @@ fn register_hotkey(handle: &AppHandle, app: &App, hotkey: &str) -> Result<(), St
 }
 
 fn main() {
+    // Started at sign-in by the old elevated task (0.2.0-0.2.2): remove that
+    // task (only an elevated process may) and leave sign-in to the Run key,
+    // which starts the app with normal rights. Running elevated breaks
+    // copy/paste with other apps.
+    if std::env::args().any(|a| a == "--tray") && autostart::elevated() {
+        autostart::retire_old_task();
+        return;
+    }
     static HANDLE: OnceLock<AppHandle> = OnceLock::new();
     let app = tauri::Builder::default()
-        // A second launch (or a shortcut click) opens a new window in the running app.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| open_search_window(app)))
+        // A second launch (or a shortcut click) opens a new window in the running
+        // app; a second sign-in start (--tray) stays in the tray.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !args.iter().any(|a| a == "--tray") {
+                open_search_window(app);
+            }
+        }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             HANDLE.set(app.handle().clone()).ok();
