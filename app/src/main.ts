@@ -113,7 +113,16 @@ const columns: Column[] = [
 for (const c of columns) if (savedWidths[c.key]) c.width = savedWidths[c.key];
 
 // Column order and visibility (header: right-click to show/hide, drag to move).
-const DEFAULT_ORDER = columns.map((c) => c.key);
+const DEFAULT_ORDER: SortKey[] = ["name", "ext", "path", "size", "modified", "created"];
+const DEFAULT_HIDDEN: SortKey[] = ["created"];
+// 0.3.4: new defaults (name, ext, folder, size, modified; newest first). Applied once to existing installs.
+if (localStorage.getItem("colDefaults") !== "2") {
+  localStorage.setItem("colOrder", JSON.stringify(DEFAULT_ORDER));
+  localStorage.setItem("colHidden", JSON.stringify(DEFAULT_HIDDEN));
+  localStorage.setItem("sort", "modified");
+  localStorage.setItem("desc", "1");
+  localStorage.setItem("colDefaults", "2");
+}
 let colOrder: SortKey[] = JSON.parse(localStorage.getItem("colOrder") || "null") ?? DEFAULT_ORDER;
 colOrder = [...colOrder.filter((k) => DEFAULT_ORDER.includes(k)), ...DEFAULT_ORDER.filter((k) => !colOrder.includes(k))];
 const colHidden = new Set<SortKey>(JSON.parse(localStorage.getItem("colHidden") || "[]"));
@@ -136,7 +145,7 @@ const viewport = $("viewport");
 const spacer = $("spacer");
 const rowsEl = $("rows");
 
-let sort: SortKey = (localStorage.getItem("sort") as SortKey) || "name";
+let sort: SortKey = (localStorage.getItem("sort") as SortKey) || "modified";
 let desc = localStorage.getItem("desc") === "1";
 let wantedGen = 0; // newest search we asked for
 let gen = 0; // search whose results are shown
@@ -470,6 +479,7 @@ colMenu.addEventListener("click", (ev) => {
   if (it.dataset.reset) {
     colOrder = [...DEFAULT_ORDER];
     colHidden.clear();
+    for (const k of DEFAULT_HIDDEN) colHidden.add(k);
     colMenu.hidden = true;
   } else {
     const k = it.dataset.k as SortKey;
@@ -906,9 +916,11 @@ async function openSettings(section?: string) {
   }
 }
 
-$("btn-save").addEventListener("click", async () => {
+// Moves the pasted paths into the target list above (saved with 保存).
+function addTargets() {
   if (!draft) return;
-  for (const p of lines($<HTMLTextAreaElement>("targets-add").value)) {
+  const box = $<HTMLTextAreaElement>("targets-add");
+  for (const p of lines(box.value)) {
     const path = p.replace(/[\\/]+$/, "") + (/^[A-Za-z]:$/.test(p.replace(/[\\/]+$/, "")) ? "\\" : "");
     if (draft.targets.some((t) => t.path.toLowerCase() === path.toLowerCase())) continue;
     const unc = path.startsWith("\\\\") || path.startsWith("//");
@@ -920,6 +932,17 @@ $("btn-save").addEventListener("click", async () => {
       schedule: unc ? { kind: "daily", hour: 3, minute: 0 } : { kind: "interval", hours: 1 },
     });
   }
+  box.value = "";
+  renderTargets();
+}
+$("targets-add-btn").addEventListener("click", () => {
+  addTargets();
+  $("targets-body").lastElementChild?.scrollIntoView({ block: "nearest" });
+});
+
+$("btn-save").addEventListener("click", async () => {
+  if (!draft) return;
+  addTargets();
   draft.exclusions.exclude_hidden = $<HTMLInputElement>("ex-hidden").checked;
   draft.exclusions.exclude_system = $<HTMLInputElement>("ex-system").checked;
   draft.exclusions.folders = [...new Set(lines($<HTMLTextAreaElement>("ex-folders").value))];

@@ -187,7 +187,10 @@
         </table>
         <p class="hint">「リアルタイム」をオンにすると、追加・削除・名前変更などを数秒以内にインデックスへ反映します（Everything と同じ仕組み）。定期更新は取りこぼし対策の全体スキャンです。</p>
         <label>対象を追加（パスを貼り付け。複数行で一括追加。例: <code>\\192.168.0.10\Share</code>、<code>D:\</code>）</label>
-        <textarea id="targets-add" rows="2" spellcheck="false"></textarea>
+        <div class="targets-add-row">
+          <textarea id="targets-add" rows="2" spellcheck="false"></textarea>
+          <button type="button" id="targets-add-btn" title="上の一覧に追加（保存で確定）">追加</button>
+        </div>
 
         <h2>除外</h2>
         <label><input type="checkbox" id="ex-hidden" /> 隠しファイルとフォルダを除外する</label>

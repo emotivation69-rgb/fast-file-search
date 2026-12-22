@@ -142,3 +142,6 @@ mark { background: var(--mark); color: var(--mark-fg); border-radius: 2px; }
 .pre { white-space: pre-wrap; }
 #filter { min-width: 7em; }
 .tabs-settings { margin: 0 0 4px; padding: 2px 12px; }
+.targets-add-row { display: flex; gap: 8px; align-items: stretch; }
+.targets-add-row textarea { flex: 1; }
+.targets-add-row button { min-width: 5em; }

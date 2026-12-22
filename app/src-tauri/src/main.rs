@@ -528,8 +528,17 @@ mod autostart {
         }
     }
 
-    /// Replace the old elevated task by the Run key (once).
+    const MARK_KEY: &str = r"HKCU\Software\FastFileSearch";
+    const MARK_VALUE: &str = "AutostartDefault";
+
+    /// Replace the old elevated task by the Run key (once), and turn sign-in
+    /// start on by default the first time (turning it off later sticks).
     pub fn migrate() {
+        if !run("reg.exe", &["query", MARK_KEY, "/v", MARK_VALUE]) {
+            let on = enabled() || set(true).is_ok();
+            tracing::info!("sign-in start on by default: {on}");
+            let _ = run("reg.exe", &["add", MARK_KEY, "/v", MARK_VALUE, "/t", "REG_DWORD", "/d", "1", "/f"]);
+        }
         if run("schtasks.exe", &["/Query", "/TN", OLD_TASK]) {
             let removed = run("schtasks.exe", &["/Delete", "/TN", OLD_TASK, "/F"]);
             tracing::info!("old elevated sign-in task removed: {removed}");
