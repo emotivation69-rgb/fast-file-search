@@ -16,6 +16,7 @@ pub mod replace;
 pub mod scan;
 pub mod search;
 pub mod segment;
+pub mod textcache;
 pub mod watch;
 pub mod wildcard;
 

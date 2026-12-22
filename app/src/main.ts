@@ -909,6 +909,7 @@ async function openSettings(section?: string) {
   autostartWas = await invoke<boolean>("get_autostart").catch(() => false);
   $<HTMLInputElement>("as-auto").checked = autostartWas;
   renderTargets();
+  showCacheInfo();
   dlg.showModal();
   if (section) {
     $(section).scrollIntoView({ block: "start" });
@@ -938,6 +939,21 @@ function addTargets() {
 $("targets-add-btn").addEventListener("click", () => {
   addTargets();
   $("targets-body").lastElementChild?.scrollIntoView({ block: "nearest" });
+});
+
+async function showCacheInfo() {
+  const el = $("ct-cache-info");
+  el.textContent = "…";
+  try {
+    const [files, bytes] = await invoke<[number, number]>("content_cache_info");
+    el.textContent = `${files.toLocaleString("ja-JP")} ファイル・${(bytes / 1048576).toLocaleString("ja-JP", { maximumFractionDigits: 1 })} MB`;
+  } catch {
+    el.textContent = "不明";
+  }
+}
+$("ct-cache-clear").addEventListener("click", async () => {
+  await invoke("content_cache_clear").catch(() => {});
+  showCacheInfo();
 });
 
 $("btn-save").addEventListener("click", async () => {

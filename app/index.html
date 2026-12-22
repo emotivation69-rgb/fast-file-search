@@ -208,6 +208,11 @@
           <label>これより大きいファイルは読まない（MB） <input type="number" id="ct-max" min="1" max="4096" /></label>
         </div>
         <p class="hint">除外フォルダ・除外パターンは中身検索にも適用されます。応答しない共有のファイルは「ネットワーク応答待ち上限」で打ち切ってスキャンログに記録します。</p>
+        <div class="ct-cache">
+          <span>中身の索引: <b id="ct-cache-info">…</b></span>
+          <button type="button" id="ct-cache-clear" title="保存した本文を削除（次の検索で作り直します）">索引を削除</button>
+        </div>
+        <p class="hint">一度検索したファイルの本文（Office・PDF・旧形式、共有フォルダのファイル）を保存し、次からは変更されたファイルだけを読み直します。</p>
 
         <h2>表示</h2>
         <label>テーマ

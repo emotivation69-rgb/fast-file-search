@@ -184,6 +184,20 @@ async fn pick_folder(window: Window, start: Option<String>, title: Option<String
     }
 }
 
+/// (files, bytes) of the saved texts of content search.
+#[tauri::command]
+async fn content_cache_info(app: State<'_, App>) -> Result<(u64, u64), String> {
+    let engine = app.engine.clone();
+    let i = tauri::async_runtime::spawn_blocking(move || engine.content_cache_info()).await.map_err(|e| e.to_string())?;
+    Ok((i.files, i.bytes))
+}
+
+#[tauri::command]
+async fn content_cache_clear(app: State<'_, App>) -> Result<(), String> {
+    let engine = app.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || engine.content_cache_clear()).await.map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn content_cancel(window: Window, app: State<App>) {
     app.engine.content_cancel(session_of(&window))
@@ -737,6 +751,8 @@ fn main() {
             new_window,
             content_search,
             content_cancel,
+            content_cache_info,
+            content_cache_clear,
             content_rows,
             backup_settings,
             restore_settings,

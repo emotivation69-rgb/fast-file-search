@@ -145,3 +145,4 @@ mark { background: var(--mark); color: var(--mark-fg); border-radius: 2px; }
 .targets-add-row { display: flex; gap: 8px; align-items: stretch; }
 .targets-add-row textarea { flex: 1; }
 .targets-add-row button { min-width: 5em; }
+.ct-cache { display: flex; gap: 12px; align-items: center; margin-top: 6px; }

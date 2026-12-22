@@ -10,6 +10,8 @@ use crate::config::{is_unc, TypeFilter};
 use crate::extract;
 use crate::fsys;
 use crate::query;
+use crate::segment::{self, Segment};
+use crate::textcache::TextCache;
 use crate::scan::{self, CompiledExclusions, ScanOptions, ScanOutcome, ScanProgress};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::Mutex;
@@ -43,6 +45,11 @@ pub struct ContentJob {
     pub network_timeout: Duration,
     pub probe_timeout: Duration,
     pub max_bytes: u64,
+    /// Saved texts of files read before (None: always read the files).
+    pub cache: Option<Arc<TextCache>>,
+    /// Up-to-date file-name indexes (targets kept current in real time): a
+    /// folder inside one is listed from it instead of crawling the disk.
+    pub indexed: Vec<Arc<Segment>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -226,6 +233,39 @@ pub fn normalize_filter(f: &str) -> String {
     rest.join(" ")
 }
 
+// ---------------------------------------------------------------- listing
+
+/// The files in `root` (and below, with `subfolders`) according to `seg`, or
+/// None when `root` is not inside it.
+fn indexed_files(seg: &Segment, root: &str, subfolders: bool) -> Option<Vec<usize>> {
+    let norm = |p: &str| p.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let (top, want) = (norm(&seg.root), norm(root));
+    let rest = if want == top { "" } else { want.strip_prefix(&format!("{top}\\"))? };
+    let mut node = 0usize;
+    for comp in rest.split('\\').filter(|c| !c.is_empty()) {
+        let f = segment::fold(comp);
+        node = (1..seg.len()).find(|&i| seg.parent[i] as usize == node && seg.is_dir(i) && seg.folded_name(i) == f)?;
+    }
+    let mut inside = vec![false; seg.len()];
+    inside[node] = true;
+    let mut out = Vec::new();
+    for i in node + 1..seg.len() {
+        let p = seg.parent[i] as usize;
+        if p >= i {
+            return None; // not in parent-first order: crawl instead
+        }
+        if !inside[p] {
+            continue;
+        }
+        if seg.is_dir(i) {
+            inside[i] = subfolders;
+        } else {
+            out.push(i);
+        }
+    }
+    Some(out)
+}
+
 // ---------------------------------------------------------------- reading
 
 struct Task {
@@ -259,6 +299,7 @@ struct Shared {
     started: Instant,
     on_hit: HitFn,
     on_error: ErrorFn,
+    cache: Option<Arc<TextCache>>,
 }
 
 fn read_capped(path: &str, max: u64) -> std::io::Result<Vec<u8>> {
@@ -307,19 +348,36 @@ fn process(sh: &Shared, slot: &Slot, t: &Task) {
             (sh.on_error)(&t.path, e);
         }
     };
-    let bytes = match read_capped(&t.path, sh.max_bytes) {
-        Ok(b) => b,
-        Err(e) => return fail(&e.to_string()),
+    // Office/PDF text is costly to get, and so is anything on a share: keep it.
+    let cache = sh.cache.as_ref().filter(|_| kind != extract::Kind::Text || t.network);
+    let saved = cache.and_then(|c| c.get(&t.path, t.size, t.modified_ms));
+    let text = match saved {
+        Some(Some(text)) => text,
+        Some(None) => return,
+        None => {
+            let bytes = match read_capped(&t.path, sh.max_bytes) {
+                Ok(b) => b,
+                Err(e) => return fail(&e.to_string()),
+            };
+            if sh.cancel.is_cancelled() || slot.abandoned.load(Ordering::SeqCst) {
+                return;
+            }
+            let text = match extract::extract(kind, &bytes) {
+                Ok(t) => t,
+                Err(e) => return fail(&e),
+            };
+            drop(bytes);
+            if let Some(c) = cache {
+                if !slot.abandoned.load(Ordering::SeqCst) && (t.size <= sh.max_bytes) {
+                    c.put(&t.path, t.size, t.modified_ms, text.as_deref());
+                }
+            }
+            match text {
+                Some(t) => t,
+                None => return,
+            }
+        }
     };
-    if sh.cancel.is_cancelled() || slot.abandoned.load(Ordering::SeqCst) {
-        return;
-    }
-    let text = match extract::extract(kind, &bytes) {
-        Ok(Some(t)) => t,
-        Ok(None) => return,
-        Err(e) => return fail(&e),
-    };
-    drop(bytes);
     if let Some((count, lines)) = matcher.search(&text) {
         if slot.abandoned.load(Ordering::SeqCst) || sh.cancel.is_cancelled() {
             return;
@@ -368,7 +426,7 @@ pub fn run(job: &ContentJob, cancel: &CancelToken, progress: Arc<ContentProgress
     let filter = query::compile(&normalize_filter(&job.file_filter), "file", &cx);
 
     let (tx, rx): (Sender<Task>, Receiver<Task>) = unbounded();
-    let sh = Arc::new(Shared { tasks: rx, mode, cancel: cancel.clone(), progress: progress.clone(), max_bytes: job.max_bytes, started: Instant::now(), on_hit, on_error: on_error.clone() });
+    let sh = Arc::new(Shared { tasks: rx, mode, cancel: cancel.clone(), progress: progress.clone(), max_bytes: job.max_bytes, started: Instant::now(), on_hit, on_error: on_error.clone(), cache: job.cache.clone() });
     let local_timeout = Duration::from_secs(120); // CPU-bound parsing of a single local file
     let slots: Mutex<Vec<Arc<Slot>>> = Mutex::new(Vec::new());
     for _ in 0..job.threads.max(1) {
@@ -385,6 +443,30 @@ pub fn run(job: &ContentJob, cancel: &CancelToken, progress: Arc<ContentProgress
                     let (filter, progress, on_error) = (&filter, &progress, &on_error);
                     ls.spawn(move || {
                         let net = is_unc(root);
+                        let send = |seg: &Segment, i: usize| {
+                            if seg.is_dir(i) || !filter.matches(seg, i) {
+                                return;
+                            }
+                            progress.files_total.fetch_add(1, Ordering::Relaxed);
+                            let _ = tx.send(Task {
+                                path: seg.full_path(i),
+                                name: seg.name(i).to_string(),
+                                folder: seg.folder_path(i),
+                                ext: seg.ext(i).to_lowercase(),
+                                size: seg.size[i],
+                                modified_ms: if seg.modified[i] > 0 { (seg.modified[i] - fsys::FILETIME_UNIX_EPOCH) / 10_000 } else { 0 },
+                                network: net,
+                            });
+                        };
+                        if let Some((seg, files)) = job.indexed.iter().find_map(|seg| indexed_files(seg, root, job.subfolders).map(|f| (seg, f))) {
+                            for i in files {
+                                if cancel.is_cancelled() {
+                                    return;
+                                }
+                                send(seg, i);
+                            }
+                            return;
+                        }
                         let opts = ScanOptions {
                             root: root.clone(),
                             include_subfolders: job.subfolders,
@@ -399,19 +481,7 @@ pub fn run(job: &ContentJob, cancel: &CancelToken, progress: Arc<ContentProgress
                                     if cancel.is_cancelled() {
                                         return;
                                     }
-                                    if seg.is_dir(i) || !filter.matches(&seg, i) {
-                                        continue;
-                                    }
-                                    progress.files_total.fetch_add(1, Ordering::Relaxed);
-                                    let _ = tx.send(Task {
-                                        path: seg.full_path(i),
-                                        name: seg.name(i).to_string(),
-                                        folder: seg.folder_path(i),
-                                        ext: seg.ext(i).to_lowercase(),
-                                        size: seg.size[i],
-                                        modified_ms: if seg.modified[i] > 0 { (seg.modified[i] - fsys::FILETIME_UNIX_EPOCH) / 10_000 } else { 0 },
-                                        network: net,
-                                    });
+                                    send(&seg, i);
                                 }
                             }
                             ScanOutcome::Offline(e) | ScanOutcome::Failed(e) => {
@@ -459,6 +529,9 @@ pub fn run(job: &ContentJob, cancel: &CancelToken, progress: Arc<ContentProgress
             }
         }
     });
+    if let Some(c) = &job.cache {
+        c.save();
+    }
     Ok(())
 }
 
@@ -504,7 +577,7 @@ mod tests {
         std::fs::write(dir.path().join("c.txt"), "nothing").unwrap();
         std::fs::write(dir.path().join("d.bin"), [b"\0\0".as_slice(), "見積".as_bytes()].concat()).unwrap();
         let job = ContentJob {
-            roots: vec![root],
+            roots: vec![root.clone()],
             file_filter: String::new(),
             text: "見積".into(),
             case: false,
@@ -517,6 +590,8 @@ mod tests {
             network_timeout: Duration::from_secs(5),
             probe_timeout: Duration::from_secs(1),
             max_bytes: 1 << 20,
+            cache: None,
+            indexed: Vec::new(),
         };
         let hits = Arc::new(Mutex::new(Vec::new()));
         let progress = Arc::new(ContentProgress::default());
@@ -543,5 +618,21 @@ mod tests {
         let mut got = hits3.lock().clone();
         got.sort();
         assert_eq!(got, vec!["a.txt", "c.txt", "d.bin"]);
+
+        // With an up-to-date index the files are listed from it, not the disk.
+        let opts = ScanOptions { root: root.clone(), include_subfolders: true, threads: 2, timeout: None, probe_timeout: None, exclusions: CompiledExclusions::default() };
+        let ScanOutcome::Complete { segment: seg, .. } = scan::scan(&opts, &CancelToken::new(), Arc::new(ScanProgress::default()), &|_| {}) else { panic!("scan") };
+        std::fs::write(dir.path().join("sub").join("new.txt"), "見積").unwrap(); // not in the index
+        let sub = dir.path().join("sub").to_string_lossy().to_string();
+        let names = |v: Vec<usize>| -> Vec<String> { let mut n: Vec<String> = v.into_iter().map(|i| seg.name(i).to_string()).collect(); n.sort(); n };
+        assert_eq!(names(indexed_files(&seg, &sub.to_uppercase(), true).unwrap()), vec!["b.csv"]);
+        assert_eq!(names(indexed_files(&seg, &root, false).unwrap()), vec!["a.txt", "c.txt", "d.bin"]);
+        assert_eq!(indexed_files(&seg, &root, true).unwrap().len(), 4);
+        assert!(indexed_files(&seg, &format!("{root}/nope"), true).is_none());
+        let job4 = ContentJob { roots: vec![sub], text: "見積".into(), subfolders: true, indexed: vec![Arc::new(seg)], ..job3 };
+        let hits4 = Arc::new(Mutex::new(Vec::new()));
+        let h = hits4.clone();
+        run(&job4, &CancelToken::new(), Arc::new(ContentProgress::default()), Arc::new(move |x: ContentHit| h.lock().push(x.name)), Arc::new(|_: &str, _: &str| {})).unwrap();
+        assert_eq!(*hits4.lock(), vec!["b.csv".to_string()]);
     }
 }

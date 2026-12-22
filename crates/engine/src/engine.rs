@@ -14,6 +14,7 @@ use crate::scan::{self, CompiledExclusions, ScanOptions, ScanOutcome, ScanProgre
 use crate::query;
 use crate::search::{self, Hit, Snapshot, SortKey};
 use crate::segment::Segment;
+use crate::textcache::{CacheInfo, TextCache};
 use arc_swap::ArcSwap;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::{Mutex, RwLock};
@@ -161,6 +162,8 @@ struct Inner {
     dirty: Mutex<HashSet<String>>,
     last_index_event: Mutex<Option<Instant>>,
     index_event_pending: std::sync::atomic::AtomicBool,
+    /// Saved texts for content search.
+    text_cache: std::sync::OnceLock<Arc<TextCache>>,
 }
 
 #[derive(Clone)]
@@ -219,6 +222,7 @@ impl Engine {
             dirty: Mutex::new(HashSet::new()),
             last_index_event: Mutex::new(None),
             index_event_pending: std::sync::atomic::AtomicBool::new(false),
+            text_cache: std::sync::OnceLock::new(),
         });
         let engine = Engine { inner };
         engine.load_saved();
@@ -390,6 +394,18 @@ impl Engine {
                 network_timeout: Duration::from_secs(p.network_timeout_secs.max(1)),
                 probe_timeout: Duration::from_millis(p.probe_timeout_ms.max(100)),
                 max_bytes: s.content.max_file_mb.max(1) << 20,
+                cache: None, // opened on the search thread (reading the index takes a moment)
+                indexed: {
+                    let watching = self.inner.watchers.lock();
+                    let segs = self.inner.segments.lock();
+                    s.targets
+                        .iter()
+                        .filter(|t| t.enabled && t.watch && t.include_subfolders)
+                        .map(|t| key(&t.path))
+                        .filter(|k| watching.get(k).is_some_and(|c| !c.is_cancelled()))
+                        .filter_map(|k| segs.get(&k).cloned())
+                        .collect()
+                },
             }
         };
         let me = self.clone();
@@ -397,8 +413,9 @@ impl Engine {
         generation
     }
 
-    fn content_run(&self, session: u32, generation: u64, job: ContentJob, cancel: CancelToken, hits: Arc<Mutex<Vec<ContentHit>>>) {
+    fn content_run(&self, session: u32, generation: u64, mut job: ContentJob, cancel: CancelToken, hits: Arc<Mutex<Vec<ContentHit>>>) {
         let started = Instant::now();
+        job.cache = Some(self.text_cache());
         let progress = Arc::new(ContentProgress::default());
         let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let emit = {
@@ -451,6 +468,21 @@ impl Engine {
         if still_current {
             emit(true, result.err());
         }
+    }
+
+    /// The saved texts of searched files (opened on first use).
+    fn text_cache(&self) -> Arc<TextCache> {
+        self.inner.text_cache.get_or_init(|| Arc::new(TextCache::open(&self.inner.data_dir.join("content")))).clone()
+    }
+
+    /// Files and bytes in the content index.
+    pub fn content_cache_info(&self) -> CacheInfo {
+        self.text_cache().info()
+    }
+
+    /// Delete the content index (rebuilt by the next searches).
+    pub fn content_cache_clear(&self) {
+        self.text_cache().clear()
     }
 
     pub fn content_cancel(&self, session: u32) {
