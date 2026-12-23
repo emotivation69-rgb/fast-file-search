@@ -1,0 +1,104 @@
+# Reproduces an MSI install of FastFileSearch whose original .msi and cached
+# package are gone, then checks that tools/remove-old-msi.ps1 removes it and
+# that the setup.exe installer and Windows Installer work afterwards.
+name: Old MSI cleanup test
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - tools/remove-old-msi.ps1
+      - .github/workflows/msi-cleanup-test.yml
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get an old MSI build (0.3.5) and the current setup.exe
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 51094936807 -R "$GITHUB_REPOSITORY" -n FastFileSearch-windows-x64 -D old
+          mkdir -p /c/src && cp old/bundle/msi/*.msi /c/src/FastFileSearch.msi
+          mkdir -p /c/msi2 && cp old/bundle/msi/*.msi /c/msi2/FastFileSearch.msi
+          gh release download latest -R "$GITHUB_REPOSITORY" -p FastFileSearch-setup.exe -D new
+
+      - name: Install the MSI, then lose its original file and cached package
+        shell: pwsh
+        run: |
+          $p = Start-Process msiexec.exe -ArgumentList '/i', 'C:\src\FastFileSearch.msi', '/qn', '/l*v', "$env:RUNNER_TEMP\install.log" -Wait -PassThru
+          "install exit $($p.ExitCode)"; if ($p.ExitCode -ne 0) { exit 1 }
+          $u = Get-ChildItem HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall | Where-Object { $_.GetValue('DisplayName') -eq 'FastFileSearch' }
+          $code = $u.PSChildName; "product $code"; "code=$code" >> $env:GITHUB_ENV
+          Remove-Item C:\src -Recurse -Force
+          $props = Get-ChildItem HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\S-1-5-18\Products | Where-Object { (Get-ItemProperty "$($_.PSPath)\InstallProperties").DisplayName -eq 'FastFileSearch' }
+          $cache = (Get-ItemProperty "$($props.PSPath)\InstallProperties").LocalPackage
+          "cached package $cache"; Remove-Item $cache -Force
+          Test-Path 'C:\Program Files\FastFileSearch\fast-file-search.exe'
+
+      - name: Confirm the install is now stuck (uninstall needs the source)
+        shell: pwsh
+        run: |
+          $p = Start-Process msiexec.exe -ArgumentList '/x', $env:code, '/qn', '/l*v', "$env:RUNNER_TEMP\stuck.log" -Wait -PassThru
+          "uninstall without source: exit $($p.ExitCode)"
+          if ($p.ExitCode -eq 0) { Write-Host '::warning::uninstall worked without the source; the stuck state was not reproduced' }
+          if (-not (Test-Path 'C:\Program Files\FastFileSearch')) { Write-Host '::warning::program folder already gone' }
+
+      - name: Run the cleanup script
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\remove-old-msi.ps1 -Yes -BackupRoot $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Check that the MSI install is gone and backups exist
+        shell: pwsh
+        run: |
+          $bad = 0
+          $u = Get-ChildItem HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall | Where-Object { $_.GetValue('DisplayName') -eq 'FastFileSearch' }
+          if ($u) { 'uninstall entry still there'; $bad++ }
+          $pr = Get-ChildItem HKLM:\SOFTWARE\Classes\Installer\Products | Where-Object { $_.GetValue('ProductName') -eq 'FastFileSearch' }
+          if ($pr) { 'Installer\Products entry still there'; $bad++ }
+          if (Test-Path 'C:\Program Files\FastFileSearch') { 'program folder still there'; $bad++ }
+          $i = New-Object -ComObject WindowsInstaller.Installer
+          $state = $i.ProductState($env:code); "ProductState $state (-1 = unknown product)"
+          if ($state -ne -1) { $bad++ }
+          $reg = Get-ChildItem $env:RUNNER_TEMP -Recurse -Filter *.reg; "backups: $($reg.Count) .reg files"
+          if ($reg.Count -lt 3) { $bad++ }
+          if ($bad) { exit 1 }
+
+      - name: Install with setup.exe
+        shell: pwsh
+        run: |
+          $p = Start-Process new\FastFileSearch-setup.exe -ArgumentList '/S' -Wait -PassThru
+          "setup exit $($p.ExitCode)"; if ($p.ExitCode -ne 0) { exit 1 }
+          if (-not (Test-Path "$env:LOCALAPPDATA\FastFileSearch\fast-file-search.exe")) { 'not installed'; exit 1 }
+          Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FastFileSearch | Select-Object DisplayName, DisplayVersion
+
+      - name: Windows Installer still works for the same product (install and remove again)
+        shell: pwsh
+        run: |
+          $p = Start-Process msiexec.exe -ArgumentList '/i', 'C:\msi2\FastFileSearch.msi', '/qn', '/l*v', "$env:RUNNER_TEMP\reinstall.log" -Wait -PassThru
+          "reinstall exit $($p.ExitCode)"; if ($p.ExitCode -ne 0) { exit 1 }
+          $p = Start-Process msiexec.exe -ArgumentList '/x', $env:code, '/qn' -Wait -PassThru
+          "normal uninstall exit $($p.ExitCode)"; if ($p.ExitCode -ne 0) { exit 1 }
+
+      - name: Script finds nothing on a clean machine
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\remove-old-msi.ps1 -Yes -BackupRoot $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: msi-cleanup-logs
+          path: ${{ runner.temp }}/*.log
+          if-no-files-found: ignore
