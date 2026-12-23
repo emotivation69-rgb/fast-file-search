@@ -47,7 +47,6 @@ jobs:
           name: FastFileSearch-windows-x64
           path: |
             target/release/fast-file-search.exe
-            target/release/bundle/msi/*.msi
             target/release/bundle/nsis/*.exe
           if-no-files-found: error
 
@@ -61,7 +60,6 @@ jobs:
           mkdir out
           cp target/release/fast-file-search.exe out/FastFileSearch-portable.exe
           cp target/release/bundle/nsis/*-setup.exe out/FastFileSearch-setup.exe
-          cp target/release/bundle/msi/*.msi out/FastFileSearch.msi
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest out/* --prerelease --title "Latest build (${GITHUB_SHA::7})" \
             --notes "main ブランチの最新ビルドです（${GITHUB_SHA::7}）。"

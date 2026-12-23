@@ -8,7 +8,7 @@ Windows 11 (x64) 向けの高速ファイル検索アプリです。Everything �
 
 ## 入手方法
 
-GitHub の **Actions → Windows build** の最新の実行結果から `FastFileSearch-windows-x64` をダウンロードしてください。インストーラー（`.msi` / `-setup.exe`）と、インストール不要の `fast-file-search.exe` が入っています。
+GitHub の **Actions → Windows build** の最新の実行結果から `FastFileSearch-windows-x64` をダウンロードしてください。インストーラー（`-setup.exe`）と、インストール不要の `fast-file-search.exe` が入っています。MSI 版は 0.3.6 で廃止しました（元の .msi を移動・削除すると更新や削除のたびにそのファイルを求められるため）。setup.exe はアンインストーラーをインストール先に置くので、元のファイルは不要です。
 
 ## 現在できること
 
