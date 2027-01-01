@@ -510,13 +510,55 @@ mod autostart {
         Command::new(exe).args(args).creation_flags(NO_WINDOW).output().is_ok_and(|o| o.status.success())
     }
 
+    const APPROVED: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
+    /// HKCU value `sub`\`name` as raw bytes.
+    fn reg_bytes(sub: windows::core::PCWSTR, name: windows::core::PCWSTR, kind: windows::Win32::System::Registry::REG_ROUTINE_FLAGS) -> Option<Vec<u8>> {
+        use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER};
+        let mut buf = vec![0u8; 8192];
+        let mut len = buf.len() as u32;
+        let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, sub, name, kind, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len)) };
+        if r.0 != 0 {
+            return None;
+        }
+        buf.truncate(len as usize);
+        Some(buf)
+    }
+
+    /// The command in the Run key ("exe" --tray), if any.
+    fn run_command() -> Option<String> {
+        use windows::core::w;
+        let b = reg_bytes(w!(r"Software\Microsoft\Windows\CurrentVersion\Run"), w!("FastFileSearch"), windows::Win32::System::Registry::RRF_RT_REG_SZ)?;
+        let u: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
+        Some(String::from_utf16_lossy(&u))
+    }
+
+    /// Turned off in Task Manager / Settings → Startup apps (odd first byte).
+    fn disabled_by_windows() -> bool {
+        use windows::core::w;
+        reg_bytes(w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"), w!("FastFileSearch"), windows::Win32::System::Registry::RRF_RT_REG_BINARY)
+            .and_then(|b| b.first().copied())
+            .is_some_and(|b| b & 1 == 1)
+    }
+
     pub fn enabled() -> bool {
-        run("reg.exe", &["query", RUN, "/v", VALUE])
+        run_command().is_some() && !disabled_by_windows()
+    }
+
+    /// A Run entry that starts an exe that is no longer there (an older
+    /// install that was removed) is pointed at this exe.
+    pub fn repair() {
+        let Some(cmd) = run_command() else { return };
+        let exe = cmd.trim().strip_prefix('"').and_then(|r| r.split('"').next()).unwrap_or(cmd.trim()).to_string();
+        if !exe.is_empty() && !std::path::Path::new(&exe).exists() {
+            let ok = set(true).is_ok();
+            tracing::info!("sign-in start pointed at a missing exe ({exe}); repointed: {ok}");
+        }
     }
 
     pub fn set(on: bool) -> Result<(), String> {
         if !on {
-            if enabled() && !run("reg.exe", &["delete", RUN, "/v", VALUE, "/f"]) {
+            if run_command().is_some() && !run("reg.exe", &["delete", RUN, "/v", VALUE, "/f"]) {
                 return Err("自動起動を解除できませんでした".into());
             }
             return Ok(());
@@ -524,6 +566,8 @@ mod autostart {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let cmd = format!("\"{}\" --tray", exe.display());
         if run("reg.exe", &["add", RUN, "/v", VALUE, "/t", "REG_SZ", "/d", &cmd, "/f"]) {
+            // Also undo "disabled" from Task Manager / Settings → Startup apps.
+            let _ = run("reg.exe", &["delete", APPROVED, "/v", VALUE, "/f"]);
             Ok(())
         } else {
             Err("自動起動を登録できませんでした".into())
@@ -548,8 +592,9 @@ mod autostart {
     /// Replace the old elevated task by the Run key (once), and turn sign-in
     /// start on by default the first time (turning it off later sticks).
     pub fn migrate() {
+        repair();
         if !run("reg.exe", &["query", MARK_KEY, "/v", MARK_VALUE]) {
-            let on = enabled() || set(true).is_ok();
+            let on = run_command().is_some() || set(true).is_ok();
             tracing::info!("sign-in start on by default: {on}");
             let _ = run("reg.exe", &["add", MARK_KEY, "/v", MARK_VALUE, "/t", "REG_DWORD", "/d", "1", "/f"]);
         }

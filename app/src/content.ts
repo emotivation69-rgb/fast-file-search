@@ -4,6 +4,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { fileKeys } from "./filekeys";
+import { fmtSize, onSizeUnit } from "./size";
 
 export interface ContentProgress {
   type: "content_progress";
@@ -176,7 +177,7 @@ function appendRows(from: number) {
       <div class="cell" style="width:260px"><span class="ico">📄</span>${esc(h.name)}</div>
       <div class="cell num" style="width:60px">${h.count ? n(h.count) : ""}</div>
       <div class="cell" style="width:420px">${esc(h.folder)}</div>
-      <div class="cell num" style="width:100px">${n(Math.ceil(h.size / 1024))} KB</div>
+      <div class="cell num csize" style="width:100px" data-b="${h.size}">${fmtSize(h.size)}</div>
       <div class="cell" style="width:130px">${fmtDate(h.modified_ms)}</div>
     </div>`;
   }
@@ -492,6 +493,9 @@ $("c-split").addEventListener("mousedown", (ev) => {
 });
 
 export function initContent() {
+  onSizeUnit(() => {
+    for (const el of list.querySelectorAll<HTMLElement>(".csize")) el.textContent = fmtSize(Number(el.dataset.b));
+  });
   files.value = localStorage.getItem("c-files") ?? "";
   text.value = localStorage.getItem("c-text") ?? "";
   repl.value = localStorage.getItem("c-repl") ?? "";

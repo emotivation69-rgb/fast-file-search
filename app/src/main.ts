@@ -1,3 +1,4 @@
+import { fmtSize, onSizeUnit, setSizeInMB, sizeInMB } from "./size";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -88,7 +89,6 @@ const fmtDate = (ms: number) => {
   const p = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 };
-const fmtKB = (b: number) => `${Math.ceil(b / 1024).toLocaleString("ja-JP")} KB`;
 const fmtBytes = (b: number) => {
   const u = ["B", "KB", "MB", "GB", "TB"];
   let i = 0;
@@ -105,7 +105,7 @@ const savedWidths: Record<string, number> = JSON.parse(localStorage.getItem("col
 const columns: Column[] = [
   { key: "name", title: "名前", width: 320, render: (r) => `<span class="ico">${r.is_dir ? "📁" : "📄"}</span>${esc(r.name)}` },
   { key: "path", title: "フォルダ", width: 420, render: (r) => esc(r.folder) },
-  { key: "size", title: "サイズ", width: 100, num: true, render: (r) => (r.is_dir ? "" : fmtKB(r.size)) },
+  { key: "size", title: "サイズ", width: 100, num: true, render: (r) => (r.is_dir ? "" : fmtSize(r.size)) },
   { key: "modified", title: "更新日時", width: 130, render: (r) => fmtDate(r.modified_ms) },
   { key: "created", title: "作成日時", width: 130, render: (r) => fmtDate(r.created_ms) },
   { key: "ext", title: "拡張子", width: 70, render: (r) => esc(r.ext) },
@@ -313,6 +313,8 @@ async function ensureRows(start: number, n: number) {
     render();
   }
 }
+
+onSizeUnit(() => render());
 
 function render() {
   const vh = viewport.clientHeight;
@@ -908,6 +910,7 @@ async function openSettings(section?: string) {
   $<HTMLSelectElement>("ap-theme").value = draft.appearance.theme;
   autostartWas = await invoke<boolean>("get_autostart").catch(() => false);
   $<HTMLInputElement>("as-auto").checked = autostartWas;
+  $<HTMLInputElement>("ap-mb").checked = sizeInMB();
   renderTargets();
   showCacheInfo();
   dlg.showModal();
@@ -986,6 +989,7 @@ $("btn-save").addEventListener("click", async () => {
     fillFilters(draft.filters);
     setContentFolders(draft.content.folders);
     applyTheme(draft.appearance.theme, true);
+    if ($<HTMLInputElement>("ap-mb").checked !== sizeInMB()) setSizeInMB($<HTMLInputElement>("ap-mb").checked);
     dlg.close();
   } catch (e) {
     alert(`${e}`);
